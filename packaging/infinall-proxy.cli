@@ -1,0 +1,49 @@
+#!/bin/sh
+# Thin helper around the packaged service.
+set -e
+
+ENVFILE=/etc/infinall-proxy/infinall-proxy.env
+HOST=127.0.0.1
+PORT=8787
+PUBLIC_URL=""
+INFPROXY_DATA=/var/lib/infinall-proxy
+
+# shellcheck disable=SC1090
+[ -r "$ENVFILE" ] && . "$ENVFILE" 2>/dev/null || true
+
+base() {
+  if [ -n "$PUBLIC_URL" ]; then
+    printf '%s' "${PUBLIC_URL%/}"
+  else
+    printf 'http://%s:%s' "$HOST" "$PORT"
+  fi
+}
+
+case "${1:-url}" in
+  url)
+    echo "$(base)/panel"
+    ;;
+  open)
+    xdg-open "$(base)/panel" >/dev/null 2>&1 || echo "$(base)/panel"
+    ;;
+  health)
+    curl -fsS "$(base)/health" && echo
+    ;;
+  status)
+    systemctl status infinall-proxy --no-pager
+    ;;
+  start|stop|restart)
+    systemctl "$1" infinall-proxy
+    ;;
+  logs)
+    journalctl -u infinall-proxy -f
+    ;;
+  accounts)
+    sudo -u infinall-proxy env INFPROXY_DATA="$INFPROXY_DATA" \
+      /opt/infinall-proxy/bin/run --accounts
+    ;;
+  *)
+    echo "usage: infinall-proxy {url|open|health|status|start|stop|restart|logs|accounts}" >&2
+    exit 2
+    ;;
+esac

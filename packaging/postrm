@@ -1,0 +1,18 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+  purge)
+    rm -rf /var/lib/infinall-proxy
+    rm -rf /etc/infinall-proxy
+    if getent passwd infinall-proxy >/dev/null; then
+      deluser --system --quiet infinall-proxy || true
+    fi
+    ;;
+esac
+
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+fi
+
+exit 0

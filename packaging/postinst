@@ -1,0 +1,72 @@
+#!/bin/sh
+set -e
+
+NAME=infinall-proxy
+DATA=/var/lib/$NAME
+ENVFILE=/etc/$NAME/$NAME.env
+
+case "$1" in
+  configure)
+    if ! getent passwd "$NAME" >/dev/null; then
+      adduser --system --group --home "$DATA" --no-create-home \
+              --quiet --gecos "Infinall proxy" "$NAME"
+    fi
+
+    mkdir -p "$DATA/logs"
+    chown -R "$NAME:$NAME" "$DATA"
+    chmod 700 "$DATA"
+
+    # The env file holds no secrets, and the admin must be able to read and
+    # edit it without sudo gymnastics.
+    chown root:root "$ENVFILE" 2>/dev/null || true
+    chmod 644 "$ENVFILE" 2>/dev/null || true
+
+    # Carry accounts over from an earlier manual install in the admin's home,
+    # but never overwrite state the service already owns.
+    if [ -n "${SUDO_USER:-}" ] && [ ! -s "$DATA/state.json" ]; then
+      OLDHOME=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+      OLD="$OLDHOME/.$NAME"
+      if [ -s "$OLD/state.json" ]; then
+        cp -a "$OLD/state.json" "$DATA/state.json"
+        chown "$NAME:$NAME" "$DATA/state.json"
+        chmod 600 "$DATA/state.json"
+        echo "infinall-proxy: imported existing accounts from $OLD"
+      fi
+    fi
+
+    if [ -d /run/systemd/system ]; then
+      systemctl daemon-reload || true
+      systemctl enable "$NAME.service" >/dev/null 2>&1 || true
+      systemctl restart "$NAME.service" || true
+    fi
+
+    HOSTV=$(sed -n 's/^HOST=//p' "$ENVFILE" | tail -n1); HOSTV=${HOSTV:-127.0.0.1}
+    PORTV=$(sed -n 's/^PORT=//p' "$ENVFILE" | tail -n1); PORTV=${PORTV:-8787}
+
+    STATE="starting"
+    i=0
+    while [ "$i" -lt 15 ]; do
+      if curl -fsS "http://$HOSTV:$PORTV/health" >/dev/null 2>&1; then
+        STATE="running"
+        break
+      fi
+      i=$((i + 1))
+      sleep 1
+    done
+
+    printf '\n'
+    printf '  ============================================\n'
+    printf '   Infinall Proxy installed and enabled\n'
+    printf '  ============================================\n'
+    printf '   Panel    : http://%s:%s/panel\n' "$HOSTV" "$PORTV"
+    printf '   API base : http://%s:%s/v1\n' "$HOSTV" "$PORTV"
+    printf '   Service  : %s, starts automatically at boot\n' "$STATE"
+    printf '   Data     : %s\n' "$DATA"
+    printf '   Config   : %s\n' "$ENVFILE"
+    printf '   Helper   : infinall-proxy url | status | logs\n'
+    printf '  ============================================\n'
+    printf '\n'
+    ;;
+esac
+
+exit 0

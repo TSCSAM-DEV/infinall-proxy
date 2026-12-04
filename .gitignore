@@ -1,0 +1,26 @@
+# Build output: never publish binaries or bundled runtimes.
+dist/
+node/
+*.deb
+*.zip
+
+# Runtime state: accounts, API keys, logs, settings. Never commit these.
+state.json
+state.json.*
+*.jsonl
+logs/
+.env
+.env.*
+data/
+
+# Node
+node_modules/
+npm-debug.log*
+
+# Editors and OS noise
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,603 @@
+// src/upstream.js — the only place that talks to infinall.ai.
+//
+// Auth is cookie-based: /auth/login (or /auth/verify) returns an access token
+// and sets an httpOnly refresh cookie. We keep the raw cookie header per
+// account so the refresh call can be made from the server, and merge rotated
+// cookies back into the record.
+
+import { config } from "./config.js";
+import { save as saveState, flush as flushState } from "./store.js";
+
+export class UpstreamError extends Error {
+  constructor(message, { status = 0, code = "", retryable = false, kind = "upstream" } = {}) {
+    super(message);
+    this.name = "UpstreamError";
+    this.status = status;
+    this.code = code;
+    this.retryable = retryable;
+    this.kind = kind; // auth | rate | upstream | network | input
+  }
+}
+
+const UA =
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+function baseHeaders(extra = {}) {
+  return {
+    Accept: "application/json",
+    "User-Agent": UA,
+    Origin: config.appOrigin,
+    Referer: `${config.appOrigin}/`,
+    ...extra,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// cookie helpers
+// ---------------------------------------------------------------------------
+
+export function parseSetCookie(setCookies) {
+  const jar = new Map();
+  for (const raw of setCookies || []) {
+    const [pair] = String(raw).split(";");
+    const eq = pair.indexOf("=");
+    if (eq <= 0) continue;
+    jar.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+  }
+  return jar;
+}
+
+export function mergeCookies(existing, setCookies) {
+  const jar = new Map();
+  for (const part of String(existing || "").split(";")) {
+    const eq = part.indexOf("=");
+    if (eq > 0) jar.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
+  }
+  for (const [k, v] of parseSetCookie(setCookies)) jar.set(k, v);
+  return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+}
+
+function jwtExp(token) {
+  try {
+    const [, payload] = String(token).split(".");
+    const json = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    return typeof json.exp === "number" ? json.exp * 1000 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// low-level request
+// ---------------------------------------------------------------------------
+
+async function call(path, opts = {}) {
+  const {
+    method = "GET", token, cookies, body, form, headers = {}, query,
+    timeout = 30_000, signal, base = config.apiBase, redirect = "follow",
+  } = opts;
+
+  const url = new URL(base.replace(/\/$/, "") + path);
+  for (const [k, v] of Object.entries(query || {})) {
+    if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
+  }
+
+  const h = baseHeaders(headers);
+  if (token) h.Authorization = `Bearer ${token}`;
+  if (cookies) h.Cookie = cookies;
+  if (body !== undefined && !form) h["Content-Type"] = "application/json";
+
+  const signals = [];
+  if (signal) signals.push(signal);
+  const timeoutSignal = AbortSignal.timeout(timeout);
+  signals.push(timeoutSignal);
+
+  let res;
+  try {
+    res = await fetch(url, {
+      method,
+      headers: h,
+      body: form ? form : body !== undefined ? JSON.stringify(body) : undefined,
+      redirect,
+      signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0],
+    });
+  } catch (err) {
+    if (err?.name === "TimeoutError" || err?.name === "AbortError") {
+      throw new UpstreamError("upstream timed out", { status: 0, retryable: true, kind: "network" });
+    }
+    throw new UpstreamError(`upstream unreachable: ${err.message}`, {
+      status: 0, retryable: true, kind: "network",
+    });
+  }
+
+  const setCookies = typeof res.headers.getSetCookie === "function"
+    ? res.headers.getSetCookie()
+    : [];
+
+  const text = await res.text().catch(() => "");
+  let json = null;
+  if (text) {
+    try { json = JSON.parse(text); } catch {}
+  }
+  return { status: res.status, headers: res.headers, text, json, setCookies };
+}
+
+function errorFrom(res, fallback) {
+  const j = res.json || {};
+  const message = j.message || j.error?.message || j.error || fallback || `HTTP ${res.status}`;
+  const code = j.errorCode || j.code || "";
+  let kind = "upstream";
+  if (res.status === 401 || res.status === 403) kind = "auth";
+  else if (res.status === 429) kind = "rate";
+  else if (res.status >= 500) kind = "upstream";
+  else if (res.status === 400 || res.status === 422) kind = "input";
+  return new UpstreamError(String(message), {
+    status: res.status,
+    code: String(code || ""),
+    kind,
+    retryable: kind === "rate" || kind === "upstream" || res.status === 408,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// auth
+// ---------------------------------------------------------------------------
+
+export async function authMethods(email) {
+  const res = await call("/auth/methods", { method: "POST", body: { email } });
+  if (res.status !== 200) throw errorFrom(res, "could not read auth methods");
+  return res.json?.data ?? {};
+}
+
+export async function identify(email) {
+  const res = await call("/auth/identify", { method: "POST", body: { email } });
+  if (res.status !== 200) throw errorFrom(res, "could not start sign-in");
+  return res.json?.data ?? {};
+}
+
+export async function verifyOtp(sessionId, code, referralCode) {
+  const body = { sessionId, code };
+  if (referralCode) body.referralCode = referralCode;
+  const res = await call("/auth/verify", { method: "POST", body });
+  if (res.status !== 200) throw errorFrom(res, "verification failed");
+  return { ...(res.json?.data ?? {}), setCookies: res.setCookies };
+}
+
+export async function loginPassword(email, password) {
+  const res = await call("/auth/login", { method: "POST", body: { email, password } });
+  if (res.status !== 200) throw errorFrom(res, "sign-in failed");
+  return { ...(res.json?.data ?? {}), setCookies: res.setCookies };
+}
+
+// refresh rotates both the access token and (possibly) the refresh cookie.
+export async function refresh(account) {
+  const res = await call("/auth/refresh", {
+    method: "POST",
+    cookies: account.tokens.cookies,
+    timeout: 20_000,
+  });
+  if (res.status !== 200) throw errorFrom(res, "token refresh failed");
+  const data = res.json?.data ?? {};
+  const access = data.accessToken || data.access_token || "";
+  if (!access) throw new UpstreamError("refresh returned no access token", { status: 502, kind: "auth" });
+  return {
+    access,
+    accessExp: data.expiresAt ? Date.parse(data.expiresAt) || jwtExp(access) : jwtExp(access) || Date.now() + 50 * 60_000,
+    cookies: mergeCookies(account.tokens.cookies, res.setCookies),
+    userId: data.userId || account.tokens.userId || "",
+  };
+}
+
+// ---------------------------------------------------------------------------
+// account reads
+// ---------------------------------------------------------------------------
+
+async function authed(account, path, opts = {}) {
+  const token = await ensureToken(account);
+  const headers = { ...(opts.headers || {}) };
+  if (account.tokens.workspaceId) headers["X-Workspace-Id"] = account.tokens.workspaceId;
+
+  let res = await call(path, { ...opts, token, headers, cookies: account.tokens.cookies });
+  if (res.status === 401) {
+    const next = await forceRefresh(account);
+    res = await call(path, { ...opts, token: next, headers, cookies: account.tokens.cookies });
+  }
+  return res;
+}
+
+export async function ensureToken(account) {
+  const { access, accessExp } = account.tokens;
+  if (access && accessExp && accessExp - Date.now() > config.refreshSkewMs) return access;
+  if (access && !accessExp && !account.tokens.refreshedAt) return access;
+  return forceRefresh(account);
+}
+
+let refreshing = new Map();
+
+// These codes mean the cookie itself is dead and only a fresh sign-in helps.
+const DEAD_REFRESH_CODES = new Set([
+  "REFRESH_TOKEN_REVOKED",
+  "REFRESH_TOKEN_MISSING",
+  "REFRESH_TOKEN_INVALID",
+  "INVALID_REFRESH_TOKEN",
+]);
+
+export async function forceRefresh(account) {
+  const key = account.id;
+  if (refreshing.has(key)) return refreshing.get(key);
+  const p = (async () => {
+    try {
+      const next = await refresh(account);
+      account.tokens.access = next.access;
+      account.tokens.accessExp = next.accessExp;
+      account.tokens.cookies = next.cookies;
+      account.tokens.refreshedAt = Date.now();
+      if (next.userId) account.tokens.userId = next.userId;
+      account.needsReauth = false;
+      // The service rotates the refresh cookie on every call and revokes the
+      // whole token family if an old one is presented again. Persist the new
+      // cookie before returning, or a crash/restart would replay the old one
+      // and kill the account.
+      saveState();
+      flushState();
+      return next.access;
+    } catch (err) {
+      // The service rotates the refresh cookie on every call and revokes the
+      // whole token family if an old one is presented again (for example after
+      // a lost response). Mark the account so the pool stops retrying a token
+      // that can never work again.
+      if (DEAD_REFRESH_CODES.has(String(err?.code || ""))) {
+        account.needsReauth = true;
+        saveState();
+      }
+      throw err;
+    }
+  })().finally(() => refreshing.delete(key));
+  refreshing.set(key, p);
+  return p;
+}
+
+export async function fetchMe(account) {
+  const res = await authed(account, "/users/me");
+  if (res.status !== 200) throw errorFrom(res, "could not read profile");
+  return res.json?.data ?? res.json ?? {};
+}
+
+export async function fetchCredits(account) {
+  const res = await authed(account, "/credits/balance");
+  if (res.status !== 200) throw errorFrom(res, "could not read credits");
+  return res.json?.data ?? {};
+}
+
+export async function fetchWorkspaces(account) {
+  const res = await authed(account, "/workspaces");
+  if (res.status !== 200) return [];
+  const data = res.json?.data ?? res.json ?? [];
+  const list = Array.isArray(data) ? data : data.workspaces ?? [];
+  return list;
+}
+
+// ---------------------------------------------------------------------------
+// upstream memory
+// ---------------------------------------------------------------------------
+//
+// The chat service extracts facts from conversations and injects them into the
+// system prompt of every later request, across all conversations and all
+// clients sharing the account. For a proxy that is wrong: a harness owns the
+// project context and the model must not carry unrelated chats into a new
+// session. The request has no flag to disable it, so the proxy reads and
+// clears the list itself.
+
+export async function fetchMemories(account) {
+  const res = await authed(account, "/chat/api/memory");
+  if (res.status !== 200) return [];
+  const data = res.json ?? {};
+  return Array.isArray(data.memories) ? data.memories : [];
+}
+
+export async function deleteMemory(account, id) {
+  const res = await authed(account, `/chat/api/memory/${encodeURIComponent(id)}`, { method: "DELETE" });
+  return res.status >= 200 && res.status < 300;
+}
+
+export async function clearMemories(account) {
+  const list = await fetchMemories(account);
+  let removed = 0;
+  for (const m of list) {
+    if (!m?.id) continue;
+    try {
+      if (await deleteMemory(account, m.id)) removed += 1;
+    } catch {
+      // A single failure must not stop the sweep.
+    }
+  }
+  return { found: list.length, removed };
+}
+
+// ---------------------------------------------------------------------------
+// upstream conversations
+// ---------------------------------------------------------------------------
+//
+// Each run creates a chat in the user's Infinall sidebar unless it carries a
+// conversation id that already exists. A proxy that mints a fresh id per
+// request floods that list, so the proxy keeps one conversation per API key
+// and offers a prune for the chats that already piled up.
+
+export async function fetchConversations(account) {
+  const res = await authed(account, "/chat/api/conversations");
+  if (res.status !== 200) return [];
+  const data = res.json ?? {};
+  const list = Array.isArray(data.conversations) ? data.conversations : Array.isArray(data) ? data : [];
+  return list.map((c) => ({
+    id: String(c.id || ""),
+    title: String(c.title || ""),
+    messageCount: Number(c.messageCount || c.message_count || 0) || 0,
+    updatedAt: Number(c.updatedAt || c.updated_at || 0) || 0,
+  })).filter((c) => c.id);
+}
+
+export async function deleteConversation(account, id) {
+  const res = await authed(account, `/chat/api/conversations/${encodeURIComponent(id)}`, { method: "DELETE" });
+  return res.status >= 200 && res.status < 300;
+}
+
+// pruneConversations removes every chat that is not the one the proxy itself
+// keeps, so an operator can clear a flooded sidebar in one call.
+export async function pruneConversations(account, { keepIds = [] } = {}) {
+  const keep = new Set(keepIds.filter(Boolean));
+  const list = await fetchConversations(account);
+  let removed = 0;
+  let failed = 0;
+  for (const c of list) {
+    if (keep.has(c.id)) continue;
+    try {
+      if (await deleteConversation(account, c.id)) removed += 1;
+      else failed += 1;
+    } catch {
+      failed += 1;
+    }
+  }
+  return { found: list.length, removed, failed };
+}
+
+export async function fetchModels(account) {
+  const res = await authed(account, "/chat/api/models");
+  if (res.status !== 200) throw errorFrom(res, "could not read model list");
+  return res.json ?? {};
+}
+
+export async function fetchChatSettings(account) {
+  const res = await authed(account, "/chat/api/settings");
+  if (res.status !== 200) return null;
+  return res.json ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// chat runs
+// ---------------------------------------------------------------------------
+
+function newId() {
+  return crypto.randomUUID();
+}
+
+// buildForm assembles the multipart body the chat service expects. The service
+// keeps its own conversation state, so `history` carries prior turns and
+// `message` carries only the newest user text.
+export function buildChatForm({ message, model, history = [], conversationId, title, timeZone, webSearch, thinking, effort, projectId, brandId, files = [] }) {
+  const form = new FormData();
+  form.append("message", message);
+  form.append("conversation_id", conversationId || newId());
+  form.append("model", model || "auto");
+  form.append("history", JSON.stringify(history));
+  form.append("doc_ids", "[]");
+  form.append("user_seq", String(history.length));
+  form.append("title", (title || message || "New chat").slice(0, 120));
+  form.append("time_zone", timeZone || "UTC");
+  if (webSearch) form.append("web_search", "true");
+  if (thinking) {
+    form.append("thinking", "true");
+    if (effort) form.append("effort", effort);
+  }
+  if (projectId) form.append("project_id", projectId);
+  form.append("brand_id", brandId || "");
+  for (const f of files) form.append("files", f.blob, f.name);
+  return form;
+}
+
+export async function startRun(account, form, { signal } = {}) {
+  const headers = {};
+  if (account.tokens.workspaceId) headers["X-Workspace-Id"] = account.tokens.workspaceId;
+  let token = await ensureToken(account);
+  let res = await call("/chat/api/chat", {
+    method: "POST",
+    token,
+    cookies: account.tokens.cookies,
+    headers,
+    form,
+    timeout: 120_000,
+    signal,
+  });
+  if (res.status === 401) {
+    token = await forceRefresh(account);
+    res = await call("/chat/api/chat", {
+      method: "POST",
+      token,
+      cookies: account.tokens.cookies,
+      headers,
+      form,
+      timeout: 120_000,
+      signal,
+    });
+  }
+  // The real service answers 201 Created for a new run, not 200. Accept any
+  // 2xx; the run id below is the real success signal.
+  if (res.status < 200 || res.status >= 300) throw errorFrom(res, "could not start the reply");
+  const body = res.json || {};
+  const runId =
+    body.run_id || body.runId || body.id ||
+    body.data?.run_id || body.data?.runId || body.data?.id ||
+    body.run?.id || "";
+  if (!runId) throw new UpstreamError("upstream returned no run id", { status: 502, code: "NO_RUN_ID" });
+  return String(runId);
+}
+
+// parseSse turns a byte stream into {id, data} frames.
+export async function* sseFrames(body, signal) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    for (;;) {
+      if (signal?.aborted) return;
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf("\n\n")) >= 0) {
+        const raw = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 2);
+        let id;
+        // Per the SSE spec a frame may carry several data lines; they belong to
+        // one payload and are joined with newlines. Treating only the first
+        // line as data silently truncated any streamed text containing a line
+        // break, which broke multi-line answers and tool blocks.
+        const dataLines = [];
+        for (const line of raw.split("\n")) {
+          if (line.startsWith("id:")) {
+            const n = Number(line.slice(3).trim());
+            if (Number.isFinite(n)) id = n;
+          } else if (line.startsWith("data:")) {
+            dataLines.push(line.slice(5).replace(/^ /, ""));
+          } else if (line.startsWith("event:") || line.startsWith("retry:") || line.startsWith(":")) {
+            // Known SSE fields the chat service does not use for content.
+          } else if (dataLines.length) {
+            // The service usually JSON-encodes text, but a raw multi-line
+            // payload would otherwise be truncated here; keep the remainder.
+            dataLines.push(line);
+          }
+        }
+        if (dataLines.length) yield { id, data: dataLines.join("\n") };
+      }
+    }
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+}
+
+// streamRun follows a run's event log until it ends, reconnecting from the
+// last seen event id when the connection drops.
+export async function streamRun(account, runId, { onEvent, signal, after = 0 } = {}) {
+  let cursor = after;
+  let attempts = 0;
+  let idleRounds = 0;
+  let done = false;
+  const deadline = Date.now() + (config.chatTimeoutMs || 20 * 60_000);
+
+  while (!done) {
+    if (signal?.aborted) return;
+    if (Date.now() > deadline) {
+      throw new UpstreamError("the reply took too long to finish", {
+        status: 504, kind: "network", retryable: false,
+      });
+    }
+    const token = await ensureToken(account);
+    const headers = { Accept: "text/event-stream" };
+    if (account.tokens.workspaceId) headers["X-Workspace-Id"] = account.tokens.workspaceId;
+
+    let res;
+    try {
+      res = await fetch(`${config.chatBase}/api/runs/${encodeURIComponent(runId)}/events?after=${cursor}`, {
+        headers: { ...baseHeaders(headers), Authorization: `Bearer ${token}`, Cookie: account.tokens.cookies || "" },
+        signal: AbortSignal.any([signal, AbortSignal.timeout(180_000)].filter(Boolean)),
+      });
+    } catch (err) {
+      if (signal?.aborted) return;
+      attempts += 1;
+      if (attempts > 6) throw new UpstreamError("lost the connection to the reply", { status: 0, kind: "network" });
+      await sleep(Math.min(1000 * attempts, 5000));
+      continue;
+    }
+
+    if (res.status === 404) throw new UpstreamError("this reply is no longer available", { status: 404, kind: "upstream" });
+    if (res.status === 401) {
+      await forceRefresh(account);
+      attempts += 1;
+      if (attempts > 3) throw new UpstreamError("authentication lost during the reply", { status: 401, kind: "auth" });
+      continue;
+    }
+    if (!res.ok || !res.body) {
+      attempts += 1;
+      if (attempts > 6) throw errorFrom({ status: res.status, json: null }, "stream failed");
+      await sleep(Math.min(800 * attempts, 4000));
+      continue;
+    }
+
+    attempts = 0;
+    let gotData = false;
+    let lastProgress = Date.now();
+
+    // The connection can stay open indefinitely while the service produces
+    // nothing, so an idle check inside the frame loop never runs. A separate
+    // timer aborts the fetch instead, which ends the for-await and lets the
+    // caller report a real error.
+    const idleController = new AbortController();
+    let idleTimedOut = false;
+    const idleTimer = setInterval(() => {
+      if (Date.now() - lastProgress > config.idleTimeoutMs) {
+        idleTimedOut = true;
+        idleController.abort();
+      }
+    }, 5000);
+    idleTimer.unref?.();
+
+    try {
+      for await (const frame of sseFrames(res.body, AbortSignal.any([signal, idleController.signal].filter(Boolean)))) {
+        gotData = true;
+        if (frame.id !== undefined && frame.id > cursor) cursor = frame.id;
+        if (frame.data === "[DONE]") { done = true; break; }
+        let payload;
+        try {
+          payload = JSON.parse(frame.data);
+        } catch {
+          // Text frames may arrive bare rather than JSON-encoded; the caller
+          // treats a plain string as assistant text.
+          payload = frame.data;
+        }
+        // The service sends bare ": ping" comment frames while it thinks. Those
+        // arrive as data and used to reset the idle counter, so a stuck run
+        // could sit for the full timeout while the client waited. Only real
+        // events count as progress.
+        if (payload !== ": ping" && payload !== "ping" && payload !== "") {
+          lastProgress = Date.now();
+        }
+        const stop = onEvent?.(payload);
+        if (stop === true || payload?.type === "run_end") { done = true; break; }
+      }
+    } finally {
+      clearInterval(idleTimer);
+    }
+
+    if (idleTimedOut) {
+      throw new UpstreamError(
+        `the service stopped responding (no output for ${Math.round(config.idleTimeoutMs / 1000)}s)`,
+        { status: 504, kind: "network", retryable: true, code: "upstream_stalled" },
+      );
+    }
+
+    if (!gotData) {
+      idleRounds += 1;
+      if (idleRounds > 60) {
+        throw new UpstreamError("the reply produced no events", { status: 504, kind: "network" });
+      }
+      await sleep(600);
+    } else {
+      idleRounds = 0;
+    }
+  }
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+export { jwtExp };

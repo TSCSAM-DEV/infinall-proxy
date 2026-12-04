@@ -1,0 +1,622 @@
+// src/openai.js — OpenAI-compatible surface over the infinall chat service.
+//
+// The upstream protocol is not token-by-token: it starts a run and then streams
+// an event log. Plain-string data frames carry assistant text; typed frames
+// carry thinking, search, sources, model routing and credits. This module
+// flattens all of that into chat.completion / chat.completion.chunk objects.
+
+import { createHash, randomBytes } from "node:crypto";
+import { config } from "./config.js";
+import {
+  UpstreamError, buildChatForm, startRun, streamRun, fetchModels, fetchChatSettings,
+} from "./upstream.js";
+import {
+  buildToolPrompt, buildJsonPrompt, workspaceHint, parseToolCalls, openAiToolCalls,
+  assistantTextForHistory, toolResultText, functionTools, toolChoice,
+  makeToolFilter,
+} from "./tools.js";
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+export const textOf = (content) => {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((p) => (typeof p === "string" ? p : p?.type === "text" ? p.text ?? "" : ""))
+      .join("");
+  }
+  return "";
+};
+
+const hex = (n = 12) => randomBytes(n).toString("hex");
+const nowSec = () => Math.floor(Date.now() / 1000);
+const estimateTokens = (s) => Math.max(1, Math.ceil(String(s || "").length / 4));
+// Estimating from a character count avoids allocating a throwaway string the
+// size of the whole request just to measure it.
+export const estimateChars = (chars) => Math.max(1, Math.ceil((chars || 0) / 4));
+
+// firstUserText returns the first user message in the list, which is the
+// stable basis for a conversation title.
+function firstUserText(body) {
+  const msgs = Array.isArray(body?.messages) ? body.messages : [];
+  for (const m of msgs) {
+    if (m?.role === "user") {
+      const t = textOf(m.content).trim();
+      if (t) return t.slice(0, 120);
+    }
+  }
+  return "";
+}
+
+// conversationKey decides which upstream conversation a request belongs to.
+//
+// The upstream keeps one conversation per id: sending a known id appends to it
+// instead of creating a new chat. Without a stable id every request becomes a
+// fresh conversation in the user's Infinall sidebar, which is what turned a
+// working harness into hundreds of one-message chats.
+//
+// Order of preference:
+//   1. an id the caller supplied (conversation_id, metadata, or the OpenAI
+//      `user` field, which harnesses reuse per session)
+//   2. a stable id derived from the client's API key, so one harness maps to
+//      one conversation and the history stays in a single place
+//   3. a hash of the first user message, for stateless callers
+export function conversationKey(body, accountId, keyId = "") {
+  const given =
+    body?.conversation_id ||
+    body?.metadata?.conversation_id ||
+    (typeof body?.user === "string" && body.user.trim() ? body.user.trim() : "");
+  if (given) return createHash("sha256").update(`c|${accountId}|${given}`).digest("hex").slice(0, 32);
+
+  // A harness sends no conversation id, but every request carries the same API
+  // key. Deriving the id from the key keeps one client in one conversation
+  // instead of creating a chat per message.
+  if (keyId) return createHash("sha256").update(`k|${accountId}|${keyId}`).digest("hex").slice(0, 32);
+
+  const msgs = Array.isArray(body?.messages) ? body.messages : [];
+  for (const m of msgs) {
+    if (m?.role === "user") {
+      const t = textOf(m.content).trim();
+      if (t) return createHash("sha256").update(`c|${accountId}|${t.slice(0, 4000)}`).digest("hex").slice(0, 32);
+    }
+  }
+  return hex(16);
+}
+
+// ---------------------------------------------------------------------------
+// model catalog
+// ---------------------------------------------------------------------------
+
+let catalog = { at: 0, models: [], access: null };
+
+const FALLBACK_MODELS = [
+  { id: "auto", name: "Auto", context: 200000, reasoning: true },
+  { id: "claude-opus-5-5", name: "Claude Opus 5.5", context: 200000, reasoning: true },
+  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", context: 200000, reasoning: true },
+  { id: "gpt-6.2-astra", name: "GPT 6.2 Astra", context: 200000, reasoning: true },
+  { id: "gpt-6.2-sol", name: "GPT 6.2 Sol", context: 200000, reasoning: true },
+];
+
+function normalizeModel(m) {
+  const id = String(m?.id || "").trim();
+  if (!id) return null;
+  return {
+    id,
+    name: String(m.name || id),
+    description: String(m.description || ""),
+    context: Number(m.context_window || m.contextWindow || m.max_input_tokens || 0) || 0,
+    output: Number(m.max_output_tokens || m.maxOutputTokens || 0) || 0,
+    reasoning: Boolean(m.reasoning ?? m.supports_reasoning),
+    vision: Boolean(m.vision ?? m.supports_images),
+    locked: Boolean(m.locked),
+    credits: m.credits ?? null,
+    raw: m,
+  };
+}
+
+export async function loadCatalog(account, { force = false, ttlMs = 5 * 60_000 } = {}) {
+  if (!force && catalog.models.length && Date.now() - catalog.at < ttlMs) return catalog;
+  const data = await fetchModels(account);
+  const models = Array.isArray(data.models) ? data.models.map(normalizeModel).filter(Boolean) : [];
+  catalog = {
+    at: Date.now(),
+    models: models.length ? models : catalog.models,
+    access: data.access ?? catalog.access,
+    council: data.council ?? null,
+  };
+  return catalog;
+}
+
+export function catalogSnapshot() {
+  return catalog;
+}
+
+export function openaiModelList() {
+  const models = catalog.models.length ? catalog.models : FALLBACK_MODELS;
+  return {
+    object: "list",
+    data: models.map((m) => ({
+      id: m.id,
+      object: "model",
+      created: 0,
+      owned_by: "infinall",
+      permission: [],
+      root: m.id,
+      parent: null,
+      context_window: m.context || undefined,
+      max_output_tokens: m.output || undefined,
+      capabilities: { reasoning: !!m.reasoning, vision: !!m.vision },
+    })),
+  };
+}
+
+export function resolveModel(requested) {
+  const models = catalog.models.length ? catalog.models : FALLBACK_MODELS;
+  const want = String(requested || "").trim();
+  if (!want) return config.defaultModel;
+  const exact = models.find((m) => m.id === want);
+  if (exact) return exact.id;
+  const lower = want.toLowerCase();
+  const ci = models.find((m) => m.id.toLowerCase() === lower);
+  if (ci) return ci.id;
+  // Accept display names ("Claude Opus 5.5") from clients that paste them.
+  const byName = models.find((m) => m.name.toLowerCase() === lower);
+  if (byName) return byName.id;
+  const loose = models.find((m) => m.id.toLowerCase().includes(lower) || lower.includes(m.id.toLowerCase()));
+  if (loose) return loose.id;
+  return want; // let upstream decide; it may accept aliases we do not know
+}
+
+// ---------------------------------------------------------------------------
+// request translation
+// ---------------------------------------------------------------------------
+
+const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
+
+function decodeDataUrl(url) {
+  const m = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(url);
+  if (!m) return null;
+  const mime = m[1] || "image/png";
+  const data = m[2] ? Buffer.from(m[3], "base64") : Buffer.from(decodeURIComponent(m[3]), "utf8");
+  return { mime, data };
+}
+
+async function collectFiles(body) {
+  const files = [];
+  const msgs = Array.isArray(body?.messages) ? body.messages : [];
+  const last = msgs[msgs.length - 1];
+  const parts = Array.isArray(last?.content) ? last.content : [];
+  let i = 0;
+  for (const p of parts) {
+    if (p?.type !== "image_url") continue;
+    const url = typeof p.image_url === "string" ? p.image_url : p.image_url?.url;
+    if (!url) continue;
+    let buf = null;
+    let mime = "image/png";
+    if (url.startsWith("data:")) {
+      const d = decodeDataUrl(url);
+      if (d) { buf = d.data; mime = d.mime; }
+    } else if (/^https?:\/\//.test(url)) {
+      try {
+        const r = await fetch(url, { signal: AbortSignal.timeout(20_000) });
+        if (r.ok) {
+          const ab = await r.arrayBuffer();
+          if (ab.byteLength <= MAX_IMAGE_BYTES) {
+            buf = Buffer.from(ab);
+            mime = r.headers.get("content-type") || mime;
+          }
+        }
+      } catch {}
+    }
+    if (!buf || buf.length > MAX_IMAGE_BYTES) continue;
+    const ext = mime.includes("jpeg") ? "jpg" : mime.includes("webp") ? "webp" : mime.includes("gif") ? "gif" : "png";
+    files.push({ blob: new Blob([buf], { type: mime }), name: `image-${++i}.${ext}` });
+  }
+  return files;
+}
+
+// historyFrom maps the message list into the {role, content, pinned} rows the
+// service keeps. System/developer messages are folded into the first user turn
+// because the upstream chat has no separate system slot.
+export function historyFrom(body) {
+  const msgs = Array.isArray(body?.messages) ? body.messages : [];
+  if (!msgs.length) return { history: [], message: "", system: "" };
+
+  const system = msgs.filter((m) => m.role === "system" || m.role === "developer").map((m) => textOf(m.content)).join("\n\n").trim();
+  const rest = msgs.filter((m) => m.role !== "system" && m.role !== "developer");
+
+  // Last user message becomes `message`; everything before it is history.
+  // A trailing run of tool results also has to become the message, because the
+  // upstream has no way to attach them to the turn that requested them.
+  let lastUser = -1;
+  for (let i = rest.length - 1; i >= 0; i--) {
+    if (rest[i].role === "user") { lastUser = i; break; }
+  }
+  if (lastUser < 0) {
+    return { history: [], message: system || "", system };
+  }
+
+  const history = [];
+  for (let i = 0; i < lastUser; i++) {
+    const m = rest[i];
+    let content = "";
+    let role = "user";
+    if (m.role === "tool") {
+      content = toolResultText(m).trim();
+      // A tool result answers the assistant, so it must not be attributed to
+      // the user; otherwise the model reads its own output as a new order.
+      role = "assistant";
+    } else if (m.role === "assistant") {
+      content = assistantTextForHistory(m);
+      role = "assistant";
+    } else {
+      content = textOf(m.content).trim();
+      role = "user";
+    }
+    if (!content) continue;
+    history.push({ role, content, pinned: false });
+  }
+
+  // Everything from the last user turn onward is the live message, including
+  // any tool results the harness appended after it.
+  //
+  // In an agent loop the last user message stays at the top of the list while
+  // the harness appends assistant calls and tool results underneath. Treating
+  // that whole run as one message builds a wall of text that grows with every
+  // iteration; after twenty calls the model sees the task repeated dozens of
+  // times and starts answering "I cannot run commands here". Only the newest
+  // turn is the live message, and the rest becomes history, which the upstream
+  // compresses on its own.
+  //
+  // A parallel tool call produces a *run* of tool results with nothing between
+  // them. Splitting that run would deliver only the last result and hand the
+  // others over as history, where they answer nothing; the model then reports
+  // the other calls as failed or missing. The whole trailing run stays together
+  // as the live message.
+  const tail = rest.slice(lastUser).map((m) => {
+    if (m.role === "tool") return { kind: "tool", text: toolResultText(m) };
+    if (m.role === "assistant") return { kind: "assistant", text: assistantTextForHistory(m) };
+    return { kind: "user", text: textOf(m.content) };
+  }).filter((e) => e.text && e.text.trim());
+
+  let liveStart = tail.length - 1;
+  while (liveStart > 0 && !tail[liveStart].text.trim()) liveStart -= 1;
+  // Walk back over a contiguous block of tool results so a parallel batch is
+  // never cut in half.
+  while (liveStart > 0 && tail[liveStart].kind === "tool" && tail[liveStart - 1].kind === "tool") {
+    liveStart -= 1;
+  }
+  // When the live turn is a batch of tool results, the assistant call that
+  // produced them belongs with it, or the results have no visible request.
+  if (tail[liveStart]?.kind === "tool" && liveStart > 0 && tail[liveStart - 1].kind === "assistant") {
+    liveStart -= 1;
+  }
+
+  const live = tail.slice(liveStart).map((e) => e.text).join("\n\n");
+  for (let i = 0; i < liveStart; i++) {
+    const text = tail[i].text.trim();
+    if (!text) continue;
+    // A tool result answers the assistant, so it is attributed to the assistant
+    // and never to the user; replayed as user text it reads like an injection.
+    const role = tail[i].kind === "user" ? "user" : "assistant";
+    history.push({ role, content: text, pinned: false });
+  }
+
+  // A mid-loop turn carries only a tool result. Without the original request
+  // nearby, the model sees a message labelled as system instructions that
+  // contains a call tag and an unexplained result, and reads it as an
+  // injection attempt: "the actions format isn't how I actually work". The
+  // task is therefore restated in the live message whenever the turn is a
+  // continuation rather than a fresh user message.
+  const task = (() => {
+    for (let i = rest.length - 1; i >= 0; i--) {
+      if (rest[i].role === "user") {
+        const t = textOf(rest[i].content).trim();
+        if (t) return t;
+      }
+    }
+    return "";
+  })();
+  const hasToolResult = tail.some((e) => e.kind === "tool");
+  const message = hasToolResult && task
+    ? `[Task you are working on]\n${task}\n\n[Latest step]\n${live}`
+    : live;
+
+  return { history, message, system };
+}
+
+// The upstream has no separate system slot, so instructions ride at the top of
+// the message behind an explicit marker. The tool contract has to live inside
+// that block: a model told about tools in the user turn tends to answer "I do
+// not have that tool", while the same text under system instructions is obeyed.
+export function composeMessage({ system, message, extra = "" }) {
+  const instructions = [extra, system].filter(Boolean).join("\n\n");
+  if (!instructions) return message;
+  return `[System instructions]\n${instructions}\n\n[User]\n${message}`;
+}
+
+export function optionsFrom(body) {
+  const opts = {
+    webSearch: false,
+    thinking: false,
+    effort: "",
+  };
+  // OpenAI has no field for these; accept common extensions and the
+  // infinall-specific ones so callers can turn them on deliberately.
+  if (body?.web_search === true || body?.webSearch === true) opts.webSearch = true;
+  if (Array.isArray(body?.tools) && body.tools.some((t) => t?.type === "web_search" || t?.type === "web_search_preview")) {
+    opts.webSearch = true;
+  }
+  const reasoning = body?.reasoning_effort || body?.reasoning?.effort || body?.thinking_effort;
+  if (reasoning) {
+    opts.thinking = true;
+    opts.effort = ["low", "medium", "high"].includes(String(reasoning)) ? String(reasoning) : "medium";
+  }
+  if (body?.thinking === true) opts.thinking = true;
+  return opts;
+}
+
+// ---------------------------------------------------------------------------
+// streaming bridge
+// ---------------------------------------------------------------------------
+
+function chunkBase(id, created, model) {
+  return { id, object: "chat.completion.chunk", created, model };
+}
+
+function deltaChunk(id, created, model, delta, finish = null) {
+  return {
+    ...chunkBase(id, created, model),
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  };
+}
+
+// runChat drives one upstream run and hands events to `emit`. It returns a
+// summary: text, reasoning, routed model, credits, and whether it completed.
+export async function runChat({ account, body, model, signal, emit, onActivity, onStart, keyId = "", _retry = false }) {
+  const { history, message: userMessage, system } = historyFrom(body);
+  if (!userMessage.trim()) throw new UpstreamError("messages must contain a user message", { status: 400, kind: "input" });
+
+  // The upstream has no tool protocol, so the contract is taught in the prompt
+  // and the reply is parsed back into tool_calls below.
+  const toolPrompt = buildToolPrompt(body);
+  const jsonPrompt = buildJsonPrompt(body);
+  const cwdPrompt = workspaceHint(body);
+  const extra = [toolPrompt, cwdPrompt, jsonPrompt].filter(Boolean).join("\n\n");
+  const message = composeMessage({ system, message: userMessage, extra });
+
+  const opts = optionsFrom(body);
+  const files = await collectFiles(body);
+  const conversationId = conversationKey(body, account.id, keyId);
+
+  const form = buildChatForm({
+    message,
+    model,
+    history,
+    conversationId,
+    // The title is only read when the conversation is first created. Using the
+    // first user message keeps it stable for the life of the conversation
+    // instead of renaming it on every request.
+    title: body?.title || firstUserText(body) || userMessage,
+    timeZone: body?.time_zone || body?.timezone || "UTC",
+    webSearch: opts.webSearch,
+    thinking: opts.thinking,
+    effort: opts.effort,
+    files,
+  });
+
+  const runId = await startRun(account, form, { signal });
+  onStart?.({ runId });
+
+  let text = "";
+  let reasoning = "";
+  let routedModel = model;
+  let credits = 0;
+  let completed = false;
+  let sawRunEnd = false;
+  let failure = null;
+  let failureCode = "";
+  const sources = [];
+
+  // With tools in play the reply may contain a call block, so the raw stream
+  // cannot be forwarded verbatim: the markup would leak to the client as text.
+  // A filter forwards ordinary prose immediately and drops only the block.
+  const wantsTools = functionTools(body).length > 0 && toolChoice(body).mode !== "none";
+  const filter = wantsTools && emit ? makeToolFilter(emit) : null;
+
+  await streamRun(account, runId, {
+    signal,
+    onEvent: (ev) => {
+      if (typeof ev === "string") {
+        // The service streams plain text as the assistant's answer.
+        if (!ev) return;
+        text += ev;
+        if (filter) filter.push(ev);
+        else emit?.({ type: "text", text: ev });
+        return;
+      }
+      if (!ev || typeof ev !== "object") return;
+      switch (ev.type) {
+        case "thinking":
+          if (ev.text) {
+            reasoning += ev.text;
+            emit?.({ type: "reasoning", text: String(ev.text) });
+          }
+          break;
+        case "model":
+          if (ev.model) {
+            routedModel = String(ev.model);
+            emit?.({ type: "model", model: routedModel });
+          }
+          break;
+        case "credits":
+          credits = Number(ev.used) || credits;
+          emit?.({ type: "credits", credits });
+          break;
+        case "sources":
+          if (Array.isArray(ev.sources)) {
+            sources.push(...ev.sources);
+            emit?.({ type: "sources", sources: ev.sources });
+          }
+          break;
+        case "status":
+        case "activity":
+        case "todo":
+        case "questions":
+        case "research":
+        case "search":
+          onActivity?.(ev);
+          emit?.({ type: "activity", event: ev });
+          break;
+        case "error": {
+          const msg = String(ev.message || "the reply failed upstream");
+          failure = msg;
+          // "All AI models are busy" is the service telling us to try another
+          // account, not a broken request. Retrying the same one wastes the
+          // caller's time, so it is tagged for immediate failover.
+          failureCode = /busy|overloaded|try again|rate.?limit/i.test(msg)
+            ? "upstream_busy"
+            : "";
+          break;
+        }
+        case "run_end":
+          sawRunEnd = true;
+          completed = ev.status !== "interrupted";
+          return true;
+        default:
+          break;
+      }
+      return false;
+    },
+  });
+
+  // Flush whatever prose the filter still holds once the run has ended.
+  filter?.end();
+
+  // A run that ends with no text, no tool call and no error is not an empty
+  // answer: the service opened a run, sent a context and a model event, then
+  // closed without producing anything. Reporting success here leaves the
+  // caller with a blank reply and no explanation, so it is treated as a
+  // failure the pool can fail over from.
+  if (!failure && !text.trim() && !reasoning.trim()) {
+    throw new UpstreamError("the service returned an empty reply", {
+      status: 502, code: "upstream_empty", kind: "upstream", retryable: true,
+    });
+  }
+
+  if (failure && !text) {
+    throw new UpstreamError(failure, {
+      // A busy upstream is reported as 429 so the pool applies a short rate
+      // cooldown and the request moves to the next account immediately.
+      status: failureCode === "upstream_busy" ? 429 : 502,
+      code: failureCode,
+      kind: failureCode === "upstream_busy" ? "rate" : "upstream",
+      retryable: true,
+    });
+  }
+
+  // The service is not consistent about the closing event: some runs end with
+  // a typed run_end, others just stop after [DONE]. A stream that finished
+  // without an error or an explicit interruption is a complete answer, so a
+  // harness never sees a false "length" truncation.
+  if (!sawRunEnd && !failure) completed = true;
+
+  // Turn the taught format back into real tool calls. Streaming clients get
+  // the calls through emit once the run ends, since a call is only known to be
+  // complete when its closing tag has arrived.
+  const parsed = wantsTools ? parseToolCalls(text) : { calls: [], text };
+
+  // A model that was given tools sometimes answers "I have no such tool" and
+  // improvises. For a harness that is worse than an error, because the agent
+  // loop silently stalls. Any reply that denies the tools earns one corrected
+  // retry, and a retry is repeated once more only when the denial persists.
+  const denial = wantsTools && !parsed.calls.length && looksLikeToolDenial(parsed.text);
+  const mustRetry = !_retry && wantsTools && !parsed.calls.length
+    && (toolChoice(body).mode === "required" || denial);
+  if (mustRetry && !signal?.aborted) {
+    const retry = await runChat({
+      account,
+      body,
+      model,
+      signal,
+      emit: null,          // prose from the discarded attempt is never delivered
+      onActivity,
+      onStart: null,
+      _retry: true,
+    });
+    if (retry.toolCalls.length || !denial) return retry;
+  }
+
+  return {
+    runId,
+    text: parsed.text,
+    rawText: text,
+    toolCalls: parsed.calls,
+    reasoning,
+    model: routedModel,
+    credits,
+    completed,
+    sources,
+    conversationId,
+  };
+}
+
+// looksLikeToolDenial spots the failure mode where the model refuses to use a
+// tool it was given. Measured on the live service, roughly one reply in five
+// drifts into "that skill is not installed" or "I cannot access tools", so a
+// corrected retry is worth the tokens: for a harness a missed call stalls the
+// whole agent loop. The patterns below were written against real outputs.
+export function looksLikeToolDenial(text) {
+  const t = String(text || "").toLowerCase();
+  if (!t) return false;
+  // A reply that actually issued a call is never a denial. A refusal may still
+  // *quote* the tag while explaining why it will not use it, so the check needs
+  // the closing tag too, not just the opener.
+  if (t.includes("</action>") || t.includes("</tool_call>")) return false;
+
+  const subject = /(tool|function|mcp|plugin|skill|action|agent|injection)/.test(t);
+  if (!subject) return false;
+
+  const denial = [
+    /\b(don't|do not|doesn't|does not|couldn't|could not|cannot|can't|won't|will not|unable)\b[^.]{0,60}\b(access|run|use|call|invoke|execute|perform|do)\b/,
+    // "I can't run that action", "I cannot perform this tool call" and similar.
+    /\b(can't|cannot|couldn't|won't|unable to|not able to)\b[^.]{0,40}\b(run|perform|execute|invoke|call|use)\b[^.]{0,40}\b(action|tool|function|command|skill)\b/,
+    /\b(don't|do not|doesn't|does not)\s+(have|possess|support)\b[^.]{0,40}\b(tool|function|skill|action|agent|access)\b/,
+    /\b(not|isn't|aren't|is not|are not)\s+(installed|available|connected|set up|configured|present|in your|in the|part of)\b/,
+    /\bno\s+(such|matching|available)\s+(tool|skill|function|action|agent)\b/,
+    /\b(prompt injection|not going to do that|refuse)\b/,
+    /\b(neither|none of)\b[^.]{0,40}\b(tool|function|skill|action)\b/,
+    /\b(lack|missing)\b[^.]{0,30}\b(tool|function|skill|access)\b/,
+    // "that is only text in a prompt", "the system message describes ... but"
+    /\b(only|just)\s+(text|words|a description|instructions?)\b[^.]{0,40}\b(prompt|message|format)\b/,
+    /\b(system message|system prompt)\b[^.]{0,60}\b(describes|mentions|says|claims|but)\b[^.]{0,40}\b(no|not|can't|cannot)\b/,
+    /\bhave no (tools|access|ability)\b/,
+  ];
+  return denial.some((re) => re.test(t));
+}
+
+export function chatCompletionObject({ id, model, text, reasoning, credits, finish = "stop", promptChars = 0, toolCalls = [] }) {
+  const message = { role: "assistant", content: text || (toolCalls.length ? null : "") };
+  if (reasoning) message.reasoning_content = reasoning;
+  if (toolCalls.length) message.tool_calls = openAiToolCalls(toolCalls);
+  const promptTokens = estimateChars(promptChars);
+  const completionTokens = estimateTokens(text || JSON.stringify(toolCalls || []));
+  return {
+    id,
+    object: "chat.completion",
+    created: nowSec(),
+    model,
+    choices: [{ index: 0, message, finish_reason: toolCalls.length ? "tool_calls" : finish }],
+    usage: {
+      prompt_tokens: promptTokens,
+      completion_tokens: completionTokens,
+      total_tokens: promptTokens + completionTokens,
+      estimated: true,
+      infinall_credits: credits || 0,
+    },
+  };
+}
+
+export { chunkBase, deltaChunk, nowSec, estimateTokens, hex };

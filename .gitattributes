@@ -1,0 +1,13 @@
+# Batch files must keep CRLF or cmd.exe misparses labels and goto.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Shell scripts must keep LF or they fail on Linux with "bad interpreter".
+*.sh text eol=lf
+postinst text eol=lf
+prerm text eol=lf
+postrm text eol=lf
+run text eol=lf
+
+# Everything else is normalised.
+* text=auto

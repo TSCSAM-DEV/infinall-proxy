@@ -1,0 +1,37 @@
+[Unit]
+Description=Infinall multi-account proxy
+Documentation=file:///usr/share/doc/infinall-proxy/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=infinall-proxy
+Group=infinall-proxy
+WorkingDirectory=/opt/infinall-proxy
+EnvironmentFile=-/etc/infinall-proxy/infinall-proxy.env
+ExecStart=/opt/infinall-proxy/bin/run
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+StateDirectory=infinall-proxy
+StateDirectoryMode=0700
+
+# Hardening. MemoryDenyWriteExecute stays off because the JavaScript engine
+# needs writable-executable pages for its just-in-time compiler.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/infinall-proxy
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

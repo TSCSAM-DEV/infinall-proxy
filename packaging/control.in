@@ -1,0 +1,16 @@
+Package: infinall-proxy
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: tscsam <tscsam@users.noreply.github.com>
+Installed-Size: @SIZE@
+Depends: adduser, systemd, curl, ca-certificates@NODEDEP@
+Section: web
+Priority: optional
+Homepage: https://infinall.ai
+Description: Multi-account OpenAI-compatible proxy for infinall.ai
+ Turns one or more infinall.ai accounts into a local, OpenAI-compatible
+ endpoint with a web control panel, automatic account rotation, per-key
+ rate limits and request logging.
+ .
+ The panel needs no password and answers requests from this machine only
+ unless ALLOW_REMOTE_PANEL is set in the environment file.

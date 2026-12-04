@@ -1,0 +1,30 @@
+#!/bin/sh
+# Picks the bundled runtime first, then any system one, so the package works
+# on an Ubuntu release whose own Node.js is too old.
+#
+# DIR is resolved from this script's own location so the tree also runs from a
+# temporary extraction during testing; /opt/infinall-proxy stays the default.
+set -e
+
+SELF=$0
+case "$SELF" in
+  */*) HERE=$(cd "$(dirname "$SELF")" && pwd) ;;
+  *)   HERE=$(cd "$(dirname "$(command -v "$SELF")")" && pwd) ;;
+esac
+
+if [ -f "$HERE/../src/index.js" ]; then
+  DIR=$(cd "$HERE/.." && pwd)
+else
+  DIR=/opt/infinall-proxy
+fi
+
+if [ -x "$DIR/node/bin/node" ]; then
+  NODE="$DIR/node/bin/node"
+elif command -v node >/dev/null 2>&1; then
+  NODE="$(command -v node)"
+else
+  echo "infinall-proxy: no Node.js runtime found" >&2
+  exit 1
+fi
+
+exec "$NODE" "$DIR/src/index.js" "$@"
