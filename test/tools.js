@@ -148,5 +148,51 @@ check("the contract names the platform tools to ignore", /web search/i.test(cont
 check("the contract forbids claiming them", /never offer them/i.test(contract) || /never claim them/i.test(contract));
 check("the contract answers a tool-list question with the real list", /list only the names below/i.test(contract));
 
+// --- universal schema rendering --------------------------------------------
+// A harness can send any JSON Schema shape. Every one must render without
+// losing the structure, or the model calls the tool with wrong arguments.
+import { describe, renderTool, renderTools } from "../src/schema.js";
+
+const shapes = [
+  ["plain", { type: "object", properties: { a: { type: "string" } }, required: ["a"] }, /a \(string, required\)/],
+  ["nullable type array", { type: "object", properties: { a: { type: ["string", "null"] } } }, /string \| null/],
+  ["enum without type", { type: "object", properties: { a: { enum: ["x", "y"] } } }, /one of: "x", "y"/],
+  ["const", { type: "object", properties: { a: { const: 7 } } }, /must be 7/],
+  ["anyOf", { type: "object", properties: { a: { anyOf: [{ type: "string" }, { type: "number" }] } } }, /\(string \| number\)/],
+  ["oneOf objects and arrays", { type: "object", properties: { a: { oneOf: [{ type: "object", properties: { b: { type: "string" } } }, { type: "array", items: { type: "string" } }] } } }, /object \{|array of string/],
+  ["array of array", { type: "object", properties: { a: { type: "array", items: { type: "array", items: { type: "number" } } } } }, /array of array of number/],
+  ["$ref into $defs", { type: "object", $defs: { P: { type: "object", properties: { lat: { type: "number" } } } }, properties: { p: { $ref: "#/$defs/P" } } }, /object \{ lat: number/],
+  ["additionalProperties", { type: "object", properties: { a: { type: "string" } }, additionalProperties: { type: "number" } }, /additional keys: number/],
+  ["allOf merge", { type: "object", allOf: [{ properties: { a: { type: "string" } } }, { properties: { b: { type: "number" } } }] }, /a \(string, optional\)[\s\S]*b \(number, optional\)/],
+];
+for (const [label, schema, re] of shapes) {
+  const out = renderTool({ name: "t", description: "d", parameters: schema });
+  check(`schema renders: ${label}`, re.test(out), out.replace(/\n/g, " ").slice(0, 160));
+}
+
+const freeform = renderTool({ name: "t", description: "d", parameters: { type: "object", additionalProperties: true } });
+check("free-form arguments are announced", /free-form/.test(freeform), freeform);
+const noParams = renderTool({ name: "t", description: "d", parameters: { type: "object", properties: {} } });
+check("a tool with no parameters says so", /no parameters/.test(noParams), noParams);
+
+// A cyclic $ref must not hang or blow the stack.
+const cyclic = { type: "object", $defs: { N: { type: "object", properties: { next: { $ref: "#/$defs/N" } } } }, properties: { root: { $ref: "#/$defs/N" } } };
+check("a cyclic $ref terminates", typeof renderTool({ name: "t", description: "d", parameters: cyclic }) === "string");
+
+// Many tools must fall back to a compact form instead of eating the context.
+const many = Array.from({ length: 120 }, (_, i) => ({ name: `t${i}`, description: "x".repeat(200), parameters: { type: "object", properties: { a: { type: "string" } } } }));
+const rendered = renderTools(many);
+check("a large tool set is rendered compactly", rendered.length < 20000, `${rendered.length} chars`);
+check("a compact render still names every tool", many.every((t) => rendered.includes(t.name)));
+
+// --- arbitrary tool names --------------------------------------------------
+const oddNames = ["mcp__fs__read", "a.b.c", "ns/thing", "名前_検索", "x".repeat(120), "with space", "UPPER_lower"];
+for (const n of oddNames) {
+  const prompt = buildToolPrompt({ tools: [{ type: "function", function: { name: n, description: "d", parameters: { type: "object", properties: {} } } }] });
+  check(`odd name survives the contract: ${n.slice(0, 20)}`, prompt.includes(n));
+  const parsed = parseToolCalls(`<action>${JSON.stringify({ tool: n, input: { a: 1 } })}</action>`);
+  check(`odd name survives parsing: ${n.slice(0, 20)}`, parsed.calls[0]?.name === n);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

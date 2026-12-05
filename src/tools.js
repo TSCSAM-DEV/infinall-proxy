@@ -8,49 +8,17 @@
 // conversation so multi-turn agent loops keep working.
 
 import { randomBytes } from "node:crypto";
+import { renderTool, renderTools } from "./schema.js";
 
 // Models are inconsistent about the tag name even when told which to use, so
 // both the documented <action> and the older <tool_call> are accepted.
 const CALL_RE = /<(action|tool_call)>\s*([\s\S]*?)\s*<\/\1>/gi;
 const FENCE_RE = /```(?:json|tool_call|action)?\s*(\{[\s\S]*?\})\s*```/gi;
 
-// OpenAI sends `function.parameters` as a JSON schema. Models follow a compact
-// rendering better than raw schema JSON, so each parameter is listed inline,
-// with nested objects and arrays spelled out because a model that only sees
-// "array" tends to flatten or skip the structure.
-function describeType(spec, depth = 0) {
-  if (!spec || typeof spec !== "object") return "any";
-  if (spec.type === "array") {
-    const inner = spec.items ? describeType(spec.items, depth + 1) : "any";
-    return `array of ${inner}`;
-  }
-  if (spec.type === "object" && spec.properties && depth < 3) {
-    const required = new Set(Array.isArray(spec.required) ? spec.required : []);
-    const inner = Object.entries(spec.properties).map(([k, v]) => {
-      const mark = required.has(k) ? "required" : "optional";
-      return `${k} (${describeType(v, depth + 1)}, ${mark})`;
-    });
-    return `object { ${inner.join(", ")} }`;
-  }
-  if (spec.type) return String(spec.type);
-  if (spec.enum) return "string";
-  return "any";
-}
-
-function describeParameters(schema) {
-  const props = schema?.properties;
-  if (!props || typeof props !== "object") return "no parameters";
-  const required = new Set(Array.isArray(schema.required) ? schema.required : []);
-  const parts = [];
-  for (const [name, spec] of Object.entries(props)) {
-    const type = describeType(spec);
-    const mark = required.has(name) ? "required" : "optional";
-    const desc = spec?.description ? ` — ${String(spec.description).replace(/\s+/g, " ").slice(0, 160)}` : "";
-    const enumHint = Array.isArray(spec?.enum) ? ` one of: ${spec.enum.map((v) => JSON.stringify(v)).join(", ")}` : "";
-    parts.push(`    - ${name} (${type}, ${mark})${enumHint}${desc}`);
-  }
-  return parts.length ? parts.join("\n") : "no parameters";
-}
+// Schema rendering lives in schema.js so it can handle every shape a harness
+// sends: $ref chains, anyOf/oneOf unions, type arrays, enums without a type,
+// arrays of arrays, additionalProperties and deep nesting.
+export { renderTool, renderTools } from "./schema.js";
 
 export function functionTools(body) {
   const list = Array.isArray(body?.tools) ? body.tools : [];
@@ -112,10 +80,7 @@ export function buildToolPrompt(body) {
     "",
     "Actions the harness accepts:",
   ];
-  for (const t of tools) {
-    lines.push(`- ${t.name}: ${t.description || "no description"}`);
-    lines.push(describeParameters(t.parameters));
-  }
+  lines.push(renderTools(tools));
   if (choice.mode === "required") {
     lines.push("");
     lines.push(choice.name
