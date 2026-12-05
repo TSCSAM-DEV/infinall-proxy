@@ -113,18 +113,40 @@ export function noteSuccess(account, { tokens = 0, model = "" } = {}) {
 }
 
 // warmTokens makes sure an account has a live access token before use, so a
-// request is not wasted on an expired token. An account whose refresh cookie
-// was revoked upstream cannot recover without a new sign-in, so it is skipped
-// rather than hammered.
+// request is not wasted on an expired token.
+//
+// An account flagged needsReauth is not dead for ever. The flag records that a
+// refresh once failed with a revoked cookie, but the cookie can be renewed in
+// the browser, and a stale flag would then keep a working account out of the
+// pool indefinitely. So the flag only stops the *background* refresh from
+// hammering the upstream; a real request still gets one honest attempt, and a
+// successful refresh clears the flag.
+const lastProbe = new Map(); // accountId -> epoch ms
+
 export async function warm(account) {
+  // Probe a flagged account at most once a minute, so a genuinely dead one
+  // does not cost a network round trip on every request.
   if (account.needsReauth) {
-    account.lastError = account.lastError || "sign-in expired; add this account again";
-    return false;
+    const seen = lastProbe.get(account.id) || 0;
+    if (Date.now() - seen < 60_000) {
+      account.lastError = account.lastError || "sign-in expired; add this account again";
+      return false;
+    }
+    lastProbe.set(account.id, Date.now());
   }
   try {
     await ensureToken(account);
+    if (account.needsReauth) {
+      account.needsReauth = false;
+      account.lastError = "";
+      lastProbe.delete(account.id);
+      save();
+    }
     return true;
   } catch (err) {
+    if (account.needsReauth) {
+      account.lastError = account.lastError || "sign-in expired; add this account again";
+    }
     noteFailure(account, err);
     return false;
   }

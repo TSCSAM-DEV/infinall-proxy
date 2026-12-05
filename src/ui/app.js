@@ -167,7 +167,7 @@ function renderHealth() {
     let cls = "ok";
     let label = "Healthy";
     if (!a.enabled) { cls = "off"; label = "Disabled"; }
-    else if (a.needsReauth) { cls = "err"; label = "Sign-in expired"; }
+    else if (a.needsReauth) { cls = "err"; label = "Sign in again"; }
     else if (a.cooling) {
       const why = /busy|overload/i.test(a.cooldownReason || "") ? "Upstream busy"
         : /rate|429|too many/i.test(a.cooldownReason || "") ? "Rate limited"
@@ -203,7 +203,7 @@ function renderAccounts() {
   const rows = d.accounts.map((a) => {
     let status = `<span class="pill ok">Active</span>`;
     if (!a.enabled) status = `<span class="pill off">Disabled</span>`;
-    else if (a.needsReauth) status = `<span class="pill err">Sign-in expired</span>`;
+    else if (a.needsReauth) status = `<span class="pill err" title="The refresh cookie was revoked. Use the One-time code tab to add this account again.">Sign in again</span>`;
     else if (a.cooling) {
       // Say why, not just that it is cooling: a busy upstream and an expired
       // token look identical to the operator otherwise.

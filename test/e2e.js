@@ -434,9 +434,16 @@ async function main() {
       && r.data?.error?.code === "account_needs_reauth", JSON.stringify(r.data).slice(0, 200));
     r = await api("state");
     check("the account is flagged for re-authentication", r.data?.accounts?.[0]?.needsReauth === true);
+    // The flag suppresses the background refresh, but a real request still gets
+    // one honest attempt: the cookie may have been renewed in the browser, or
+    // the earlier failure may have been transient. Once the upstream answers
+    // again, the flag must clear itself or the account stays dead for ever.
     r = await chat({ model: "auto", messages: [{ role: "user", content: "after revoke" }] }, key);
-    check("a chat on a dead account explains it needs a new sign-in", r.status === 401
-      && String(r.json?.error?.code || "").includes("needs_reauth"), JSON.stringify(r.json).slice(0, 220));
+    check("a recovered account answers again", r.status === 200 && r.json?.choices?.[0]?.message?.content,
+      JSON.stringify(r.json).slice(0, 220));
+    r = await api("state");
+    check("the re-auth flag clears after a successful refresh",
+      r.data?.accounts?.[0]?.needsReauth === false, JSON.stringify(r.data?.accounts?.[0] || {}).slice(0, 200));
     mockState().revokeRefresh = false;
 
     // ---- re-adding a dead account revives the same record -----------------

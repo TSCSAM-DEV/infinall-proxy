@@ -68,6 +68,7 @@ export function buildToolPrompt(body) {
     '<action>{"tool":"TOOL_NAME","input":{}}</action>',
     `Emit ${parallel}. Do not wrap the block in a code fence and do not add prose around it.`,
     "Put every argument in the input object, using the exact parameter names below.",
+    "The parameter names are exact. Do not rename them, do not translate them, and do not substitute a synonym: a tool that takes `skill` must receive `skill`, never `name` or `tool`. When a tool is listed without parameters, pass the single most obvious argument the task implies, named after what it is.",
     "Nested objects and arrays are expected when the schema asks for them.",
     "Every action listed below is installed and available right now. Never reply that a function, skill or action is missing, not installed, not found, or unavailable, and never ask the user to perform the step manually.",
     "If an action returns an error, read the error and try a different action or different arguments before giving up. A failed action is not the end of the task.",

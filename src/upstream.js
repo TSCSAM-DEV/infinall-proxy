@@ -314,6 +314,26 @@ export async function clearMemories(account) {
   return { found: list.length, removed };
 }
 
+// clearMemoriesIfAny is the pre-request sweep. It must be cheap: the chat path
+// calls it on every single request, and the upstream takes about three seconds
+// per call, which in a ten-step agent loop becomes half a minute of pure
+// latency. A cached empty result means the common case costs nothing.
+const memoryProbe = new Map(); // accountId -> { at, empty }
+
+export async function clearMemoriesIfAny(account, { ttlMs = 60_000 } = {}) {
+  const cached = memoryProbe.get(account.id);
+  if (cached && cached.empty && Date.now() - cached.at < ttlMs) return { found: 0, removed: 0, skipped: true };
+  const result = await clearMemories(account);
+  memoryProbe.set(account.id, { at: Date.now(), empty: result.found === 0 });
+  return result;
+}
+
+// forgetMemoryCache drops the cache so the next request probes again; used
+// after a run, which may have written new facts.
+export function forgetMemoryCache(accountId) {
+  memoryProbe.delete(accountId);
+}
+
 // ---------------------------------------------------------------------------
 // upstream conversations
 // ---------------------------------------------------------------------------

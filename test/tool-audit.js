@@ -46,9 +46,12 @@ async function ask(messages, tools, extra = {}) {
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch {}
-  if (!json) return { error: `HTTP ${res.status}: ${text.slice(0, 160)}` };
-  if (json.error) return { error: `HTTP ${res.status}: ${json.error.message}` };
+  if (!json) return { error: `HTTP ${res.status}: ${text.slice(0, 160)}`, content: "", calls: [] };
+  if (json.error) return { error: `HTTP ${res.status}: ${json.error.message}`, content: "", calls: [] };
   const c = json.choices?.[0];
+  // A response with no choices (an upstream hiccup, an empty reply) must not
+  // crash the audit; it is reported as a failure of that check instead.
+  if (!c) return { error: `no choices in response: ${text.slice(0, 120)}`, content: "", calls: [] };
   return { content: c?.message?.content || "", calls: c?.message?.tool_calls || [], finish: c?.finish_reason };
 }
 
@@ -112,8 +115,8 @@ const many = Array.from({ length: 40 }, (_, i) =>
   fn(`mcp__server${i % 5}__op${i}`, `Operation ${i}`, { type: "object", properties: { arg: { type: "string" } }, required: ["arg"] }));
 const target = many[27].function.name;
 const rMany = await ask([{ role: "user", content: `Call ${target}.` }], many);
-check("40 tools: the right one is chosen", rMany.calls[0]?.function?.name === target,
-  rMany.calls.length ? `got ${rMany.calls[0].function.name}` : "no call");
+const manyGot = rMany.calls[0]?.function?.name || "";
+check("40 tools: the right one is chosen", manyGot === target, rMany.error || (manyGot ? `got ${manyGot}` : "no call"));
 
 // ---------------------------------------------------------------------------
 // 4. parallel calls with odd names
@@ -128,7 +131,7 @@ const rPar = await ask(
   par, { parallel_tool_calls: true });
 const parNames = rPar.calls.map((c) => c.function.name).sort();
 check("parallel calls with odd names", parNames.length === 2 && parNames.includes("mcp__a__one") && parNames.includes("svc.b.two"),
-  parNames.join(",") || "no calls");
+  rPar.error || parNames.join(",") || "no calls");
 
 // ---------------------------------------------------------------------------
 // 5. nested arguments arrive intact

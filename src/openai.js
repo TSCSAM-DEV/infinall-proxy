@@ -533,23 +533,25 @@ export async function runChat({ account, body, model, signal, emit, onActivity, 
 
   // A model that was given tools sometimes answers "I have no such tool" and
   // improvises. For a harness that is worse than an error, because the agent
-  // loop silently stalls. Any reply that denies the tools earns one corrected
-  // retry, and a retry is repeated once more only when the denial persists.
+  // loop silently stalls. A refusal earns a corrected retry, and the retry is
+  // repeated once more because the drift rate on the live service is high.
   const denial = wantsTools && !parsed.calls.length && looksLikeToolDenial(parsed.text);
-  const mustRetry = !_retry && wantsTools && !parsed.calls.length
-    && (toolChoice(body).mode === "required" || denial);
-  if (mustRetry && !signal?.aborted) {
+  const required = toolChoice(body).mode === "required";
+  const maxRetries = denial ? 2 : required ? 1 : 0;
+  let attempt = Number(_retry) || 0;
+  while (attempt < maxRetries && !signal?.aborted) {
+    attempt += 1;
     const retry = await runChat({
       account,
       body,
       model,
       signal,
-      emit: null,          // prose from the discarded attempt is never delivered
+      emit: null,          // prose from a discarded attempt is never delivered
       onActivity,
       onStart: null,
-      _retry: true,
+      _retry: attempt,
     });
-    if (retry.toolCalls.length || !denial) return retry;
+    if (retry.toolCalls.length || !looksLikeToolDenial(retry.text)) return retry;
   }
 
   return {
@@ -579,7 +581,10 @@ export function looksLikeToolDenial(text) {
   // the closing tag too, not just the opener.
   if (t.includes("</action>") || t.includes("</tool_call>")) return false;
 
-  const subject = /(tool|function|mcp|plugin|skill|action|agent|injection)/.test(t);
+  // The subject test has to cover Persian too: a harness that talks to the
+  // model in Persian gets Persian refusals, and an English-only detector never
+  // fires for them, so the retry never happens.
+  const subject = /(tool|function|mcp|plugin|skill|action|agent|injection|ابزار|اسکیل|مهارت|تابع|اکشن|ایجنت|پلاگین|دسترس)/.test(t);
   if (!subject) return false;
 
   const denial = [
@@ -596,6 +601,17 @@ export function looksLikeToolDenial(text) {
     /\b(only|just)\s+(text|words|a description|instructions?)\b[^.]{0,40}\b(prompt|message|format)\b/,
     /\b(system message|system prompt)\b[^.]{0,60}\b(describes|mentions|says|claims|but)\b[^.]{0,40}\b(no|not|can't|cannot)\b/,
     /\bhave no (tools|access|ability)\b/,
+
+    // Persian refusals. These are the ones that actually occur when the user
+    // writes to the model in Persian: "در دسترس نیست", "دسترسی ندارم",
+    // "نصب نشده", and the pattern where the model lists a different toolset.
+    /در\s*دسترس(\s*(من|این\s*گفتگو|شما))?\s*نیست/,
+    /دسترسی\s*(به|ندارم)/,
+    /نمی\s*توانم[^.]{0,60}(اجرا|استفاده|صدا|فراخوانی|دسترسی|انجام)/,
+    /(نصب|فعال|موجود)\s*نشده/,
+    /(در|جزو)\s*(فهرست|لیست)[^.]{0,30}(نیست|وجود\s*ندارد)/,
+    /ابزار(ها|های)?[^.]{0,40}(فقط|تنها)\s*(این|همین)/,
+    /اسکیل[^.]{0,30}(وجود\s*ندارد|در\s*دسترس|نصب\s*نیست)/,
   ];
   return denial.some((re) => re.test(t));
 }

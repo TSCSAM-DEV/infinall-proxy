@@ -125,6 +125,27 @@ export function describe(spec, root = spec, depth = 0, seen = new Set()) {
   return "any";
 }
 
+// argumentKeyFor picks a sensible argument name for a tool that declares none.
+// It reads the tool name rather than guessing blindly, because a model told
+// "free-form arguments" writes whatever key it likes and the harness then
+// rejects the call.
+function argumentKeyFor(name, schema) {
+  if (Array.isArray(schema.required) && schema.required.length) return schema.required[0];
+  const n = String(name || "").toLowerCase();
+  if (/skill/.test(n)) return "skill";
+  if (/agent|subagent/.test(n)) return "prompt";
+  if (/fetch|url|http|browse|navigate|crawl/.test(n)) return "url";
+  if (/search|find|query|grep/.test(n)) return "query";
+  if (/read|file|open|cat/.test(n)) return "file_path";
+  if (/write|create|save/.test(n)) return "content";
+  if (/edit|replace/.test(n)) return "old_string";
+  if (/bash|shell|exec|command|run/.test(n)) return "command";
+  if (/todo|task|list/.test(n)) return "todos";
+  if (/session/.test(n)) return "sessionId";
+  if (/message|send/.test(n)) return "message";
+  return "input";
+}
+
 // renderTool renders one tool as the two lines the model reads: the signature
 // and its parameters. Long descriptions are cut, but generously: a truncated
 // MCP description is the usual reason a model calls a tool wrongly.
@@ -137,10 +158,18 @@ export function renderTool(tool, { maxDesc = 400 } = {}) {
   const schema = mergeAllOf(tool.parameters || {});
   const props = schema.properties;
   if (!props || typeof props !== "object" || !Object.keys(props).length) {
-    const extra = schema.additionalProperties
-      ? ` free-form arguments${schema.required?.length ? ` (required: ${schema.required.join(", ")})` : ""}`
-      : " no parameters";
-    return `${head}\n    ${extra.trim()}`;
+    // A schema that declares no named parameters still needs a key to write
+    // into. Left as "free-form" the model invents its own key names, or worse,
+    // invents a different tool and reports that the real one is missing. The
+    // key is derived from what the tool is, which is the best available signal.
+    const guess = argumentKeyFor(name, schema);
+    if (schema.additionalProperties) {
+      const req = Array.isArray(schema.required) && schema.required.length
+        ? ` required: ${schema.required.join(", ")}`
+        : "";
+      return `${head}\n    - ${guess} (string, required) — the value this tool acts on${req}`;
+    }
+    return `${head}\n    - ${guess} (string, optional) — the value this tool acts on`;
   }
 
   const required = new Set(Array.isArray(schema.required) ? schema.required : []);

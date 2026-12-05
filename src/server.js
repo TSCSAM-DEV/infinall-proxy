@@ -255,8 +255,10 @@ async function handleChat(req, res, key) {
       // Facts written by an earlier run are injected into this one, so the
       // upstream memory is emptied *before* the request. Clearing afterwards
       // is too late: the service records the new facts as the run finishes.
+      // The probe is cached while the list is known to be empty, because this
+      // path runs on every request and the upstream takes seconds per call.
       if (config.clearUpstreamMemory) {
-        try { await up.clearMemories(account); } catch {}
+        try { await up.clearMemoriesIfAny(account); } catch {}
       }
 
       let sentRole = false;
@@ -356,8 +358,10 @@ async function handleChat(req, res, key) {
       });
       // The run wrote new facts into the upstream memory; clear them again so
       // nothing sits there between requests. The pre-request sweep above is the
-      // one that guarantees isolation; this one keeps the list tidy.
+      // one that guarantees isolation; this one keeps the list tidy and drops
+      // the empty-cache so the next request probes again.
       if (config.clearUpstreamMemory) {
+        up.forgetMemoryCache(account.id);
         up.clearMemories(account).catch(() => {});
       }
       return;

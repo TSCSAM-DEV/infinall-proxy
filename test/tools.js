@@ -33,6 +33,19 @@ for (const s of refusals) {
   check(`refusal detected: ${s.slice(0, 45)}`, looksLikeToolDenial(s) === true);
 }
 
+// Persian refusals are the ones a Persian-speaking harness actually gets.
+const persianRefusals = [
+  "من نمی‌توانم این کار را انجام دهم، چون اسکیلی به نام cloudflare-api در دسترس من نیست.",
+  "من به اسکیلی به نام cloudflare-api دسترسی ندارم.",
+  "اسکیل cloudflare-api در دسترس نیست",
+  "ابزارهایی که در این گفتگو برایم فعال است فقط این موارد است: android-cli",
+  "اسکیل cloudflare-api نصب نشده است",
+  "این ابزار در فهرست من نیست",
+];
+for (const s of persianRefusals) {
+  check(`persian refusal detected: ${s.slice(0, 32)}`, looksLikeToolDenial(s) === true);
+}
+
 // Ordinary answers must never be treated as refusals, or every reply triggers
 // a wasted retry.
 const ordinary = [
@@ -46,6 +59,15 @@ const ordinary = [
 ];
 for (const s of ordinary) {
   check(`not a refusal: ${s.slice(0, 45)}`, looksLikeToolDenial(s) === false);
+}
+
+const persianAnswers = [
+  "سایت منتشر شد. شناسه استقرار 5686f7e1 است.",
+  "فایل را خواندم و عنوانش DigitKey است.",
+  "سه فایل در پوشه پیدا شد.",
+];
+for (const s of persianAnswers) {
+  check(`persian answer is not a refusal: ${s.slice(0, 32)}`, looksLikeToolDenial(s) === false);
 }
 
 // --- parsing ---------------------------------------------------------------
@@ -171,9 +193,16 @@ for (const [label, schema, re] of shapes) {
 }
 
 const freeform = renderTool({ name: "t", description: "d", parameters: { type: "object", additionalProperties: true } });
-check("free-form arguments are announced", /free-form/.test(freeform), freeform);
+check("free-form gets a concrete argument key", /- \w+ \(string, required\)/.test(freeform), freeform);
 const noParams = renderTool({ name: "t", description: "d", parameters: { type: "object", properties: {} } });
-check("a tool with no parameters says so", /no parameters/.test(noParams), noParams);
+check("a parameterless tool still gets a key", /- \w+ \(string, optional\)/.test(noParams), noParams);
+
+// The key is derived from the tool name, so a Skill tool receives "skill" and
+// not an invented "name".
+const skillKey = renderTool({ name: "Skill", description: "Invoke a skill", parameters: { type: "object", properties: {} } });
+check("Skill gets the skill key", /- skill \(/.test(skillKey), skillKey);
+const bashKey = renderTool({ name: "Bash", description: "Run a command", parameters: { type: "object", properties: {} } });
+check("Bash gets the command key", /- command \(/.test(bashKey), bashKey);
 
 // A cyclic $ref must not hang or blow the stack.
 const cyclic = { type: "object", $defs: { N: { type: "object", properties: { next: { $ref: "#/$defs/N" } } } }, properties: { root: { $ref: "#/$defs/N" } } };
