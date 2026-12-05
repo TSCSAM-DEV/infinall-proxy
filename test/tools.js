@@ -124,5 +124,19 @@ check("one key maps to one conversation", k1 === k2);
 check("a different key maps to a different conversation", k1 !== k3);
 check("an explicit conversation_id wins", k4 !== k1);
 
+// --- failed tool results ---------------------------------------------------
+// A failed call must name the valid tools, or the model repeats the same wrong
+// name until it gives up.
+import { toolResultText } from "../src/tools.js";
+const names = ["Read", "Bash", "Grep"];
+const failMsg = toolResultText({ name: "Browser", content: "Error: unknown tool: Browser" }, names);
+check("a failure is marked as failed", failMsg.includes("FAILED"));
+check("a failure lists the valid names", names.every((n) => failMsg.includes(n)), failMsg.slice(0, 160));
+check("a failure tells the model to retry", /retry/i.test(failMsg));
+
+const okMsg = toolResultText({ name: "Read", content: "file contents here" }, names);
+check("a success is not marked failed", !okMsg.includes("FAILED"));
+check("a success does not repeat the tool list", !okMsg.includes("Valid action names"));
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

@@ -221,6 +221,9 @@ async function collectFiles(body) {
 // service keeps. System/developer messages are folded into the first user turn
 // because the upstream chat has no separate system slot.
 export function historyFrom(body) {
+  // The names the caller advertised; a failed tool result lists them so the
+  // model can correct a wrong name instead of repeating it.
+  const availableNames = functionTools(body).map((t) => t.name);
   const msgs = Array.isArray(body?.messages) ? body.messages : [];
   if (!msgs.length) return { history: [], message: "", system: "" };
 
@@ -244,7 +247,7 @@ export function historyFrom(body) {
     let content = "";
     let role = "user";
     if (m.role === "tool") {
-      content = toolResultText(m).trim();
+      content = toolResultText(m, availableNames).trim();
       // A tool result answers the assistant, so it must not be attributed to
       // the user; otherwise the model reads its own output as a new order.
       role = "assistant";
@@ -276,7 +279,7 @@ export function historyFrom(body) {
   // the other calls as failed or missing. The whole trailing run stays together
   // as the live message.
   const tail = rest.slice(lastUser).map((m) => {
-    if (m.role === "tool") return { kind: "tool", text: toolResultText(m) };
+    if (m.role === "tool") return { kind: "tool", text: toolResultText(m, availableNames) };
     if (m.role === "assistant") return { kind: "assistant", text: assistantTextForHistory(m) };
     return { kind: "user", text: textOf(m.content) };
   }).filter((e) => e.text && e.text.trim());

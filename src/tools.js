@@ -97,6 +97,8 @@ export function buildToolPrompt(body) {
     "Put every argument in the input object, using the exact parameter names below.",
     "Nested objects and arrays are expected when the schema asks for them.",
     "Every action listed below is installed and available right now. Never reply that a function, skill or action is missing, not installed, not found, or unavailable, and never ask the user to perform the step manually.",
+    "If an action returns an error, read the error and try a different action or different arguments before giving up. A failed action is not the end of the task.",
+    "Only use the action names listed below. If a task seems to need something that is not in the list, solve it with the actions you do have.",
     "If no action is needed, answer normally in prose with no action block.",
     "",
     "Actions the harness accepts:",
@@ -266,13 +268,22 @@ export function assistantTextForHistory(msg) {
 
 // toolResultText renders a role:"tool" message so the model sees which call it
 // answers. A harness may batch several results; each stays on its own block.
-export function toolResultText(msg) {
+export function toolResultText(msg, availableNames = []) {
   const body = typeof msg.content === "string"
     ? msg.content
     : Array.isArray(msg.content)
       ? msg.content.map((p) => (typeof p === "string" ? p : p?.text || "")).join("")
       : "";
   const label = msg.name || msg.tool_call_id || "tool";
+
+  // When a call failed, the model needs to know which names are actually valid
+  // so it can correct itself instead of repeating the same wrong one. The list
+  // is only added on failure, to keep normal turns short.
+  const failed = /^\s*(error|unknown tool|not found|failed|enoent|eacces)/i.test(body)
+    || /unknown tool|not found/i.test(body.slice(0, 80));
+  if (failed && availableNames.length) {
+    return `[Tool result for ${label} — FAILED]\n${body}\n\nValid action names are: ${availableNames.join(", ")}. Retry with one of them or different arguments.`;
+  }
   return `[Tool result for ${label}]\n${body}`;
 }
 
