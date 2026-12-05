@@ -1,6 +1,6 @@
 {
   "name": "infinall-proxy",
-  "version": "1.7.1",
+  "version": "1.8.0",
   "private": true,
   "license": "MIT",
   "description": "Multi-account, web-panel proxy for infinall.ai with an OpenAI-compatible API",

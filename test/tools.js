@@ -138,5 +138,15 @@ const okMsg = toolResultText({ name: "Read", content: "file contents here" }, na
 check("a success is not marked failed", !okMsg.includes("FAILED"));
 check("a success does not repeat the tool list", !okMsg.includes("Valid action names"));
 
+// --- tool list override ----------------------------------------------------
+// Without an explicit override the model lists the hosting platform's own
+// tools (web search, image generation, calendars, ad libraries) as available,
+// which makes every tool list the proxy produces untrustworthy.
+const contract = buildToolPrompt({ tools: [{ type: "function", function: { name: "Read", description: "x", parameters: { type: "object", properties: {} } } }] });
+check("the contract claims exclusivity", /complete toolset/i.test(contract), contract.slice(0, 120));
+check("the contract names the platform tools to ignore", /web search/i.test(contract) && /image generation/i.test(contract));
+check("the contract forbids claiming them", /never offer them/i.test(contract) || /never claim them/i.test(contract));
+check("the contract answers a tool-list question with the real list", /list only the names below/i.test(contract));
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
