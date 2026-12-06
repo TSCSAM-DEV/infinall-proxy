@@ -255,10 +255,17 @@ async function handleChat(req, res, key) {
       // Facts written by an earlier run are injected into this one, so the
       // upstream memory is emptied *before* the request. Clearing afterwards
       // is too late: the service records the new facts as the run finishes.
-      // The probe is cached while the list is known to be empty, because this
-      // path runs on every request and the upstream takes seconds per call.
+      //
+      // This must never sit on the hot path. The upstream takes about four
+      // seconds per call, and an agent loop makes one request per step, so a
+      // blocking sweep turns a ten-step run into a forty-second stall and makes
+      // subagents hit their own timeouts. The sweep runs in the background and
+      // only blocks when the account is known to have written facts recently.
       if (config.clearUpstreamMemory) {
-        try { await up.clearMemoriesIfAny(account); } catch {}
+        const pending = up.clearMemoriesIfAny(account).catch(() => {});
+        if (up.memoryIsDirty(account.id)) {
+          try { await pending; } catch {}
+        }
       }
 
       let sentRole = false;
@@ -358,11 +365,19 @@ async function handleChat(req, res, key) {
       });
       // The run wrote new facts into the upstream memory; clear them again so
       // nothing sits there between requests. The pre-request sweep above is the
-      // one that guarantees isolation; this one keeps the list tidy and drops
-      // the empty-cache so the next request probes again.
+      // one that guarantees isolation; this one keeps the list tidy.
+      //
+      // The cache is only dropped when the sweep actually removed something.
+      // Dropping it unconditionally made every request pay the upstream round
+      // trip again — about four seconds per step, which is what made long
+      // agent runs crawl and the subagents time out.
       if (config.clearUpstreamMemory) {
-        up.forgetMemoryCache(account.id);
-        up.clearMemories(account).catch(() => {});
+        // Mark the account so the next request waits for the sweep; then clear
+        // in the background. Waiting here would add four seconds to every step.
+        up.markMemoryDirty(account.id);
+        up.clearMemories(account).then((r) => {
+          if (!r?.removed) up.forgetMemoryCache(account.id);
+        }).catch(() => {});
       }
       return;
     } catch (err) {
