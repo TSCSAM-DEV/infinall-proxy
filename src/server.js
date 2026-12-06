@@ -234,6 +234,15 @@ async function handleChat(req, res, key) {
   const created = oa.nowSec();
   const stream = body.stream === true;
 
+  // Shape diagnostics: when a run stops mid-task with no error, the only way to
+  // tell a proxy fault from a harness fault is to know what the request looked
+  // like. This records sizes and counts, never the text, so it stays compatible
+  // with logBodies being off.
+  const msgCount = Array.isArray(body.messages) ? body.messages.length : 0;
+  const toolCount = Array.isArray(body.tools) ? body.tools.length : 0;
+  const lastRole = msgCount ? String(body.messages[msgCount - 1]?.role || "") : "";
+  const hasToolMsgs = Array.isArray(body.messages) && body.messages.some((m) => m?.role === "tool");
+
   let lastErr = null;
   const retryOthers = store.getState().settings.retryOtherAccounts !== false;
 
@@ -304,7 +313,12 @@ async function handleChat(req, res, key) {
         ping.unref?.();
         writeSse(res, {
           ...oa.chunkBase(id, created, model),
-          choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }],
+          // The opening delta announces the role only. It must not carry
+          // content: "" — a client that treats "content present" as "this is a
+          // text answer" then sees an empty message and drops the tool call
+          // that follows, which looks like the model stopping with nothing to
+          // do.
+          choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }],
         });
         sentRole = true;
       };
@@ -316,17 +330,41 @@ async function handleChat(req, res, key) {
         // Prose was already streamed as it arrived; only the tool calls are
         // held back, because a call is complete only when its tag closes.
         if (result.toolCalls?.length) {
-          writeSse(res, {
-            ...oa.chunkBase(id, created, result.model || model),
-            choices: [{
-              index: 0,
-              delta: {
-                tool_calls: openAiToolCalls(result.toolCalls).map((c, i) => ({
-                  index: i, ...c,
-                })),
-              },
-              finish_reason: null,
-            }],
+          // Stream each call in the two frames the OpenAI spec uses: first the
+          // id and name, then the arguments. A strict client accumulates
+          // arguments across frames; one that receives the whole JSON string in
+          // a single frame can treat it as already-complete and drop it, which
+          // is indistinguishable from the model doing nothing.
+          const calls = openAiToolCalls(result.toolCalls);
+          calls.forEach((c, i) => {
+            writeSse(res, {
+              ...oa.chunkBase(id, created, result.model || model),
+              choices: [{
+                index: 0,
+                delta: {
+                  tool_calls: [{
+                    index: i,
+                    id: c.id,
+                    type: "function",
+                    function: { name: c.function.name, arguments: "" },
+                  }],
+                },
+                finish_reason: null,
+              }],
+            });
+            writeSse(res, {
+              ...oa.chunkBase(id, created, result.model || model),
+              choices: [{
+                index: 0,
+                delta: {
+                  tool_calls: [{
+                    index: i,
+                    function: { arguments: c.function.arguments },
+                  }],
+                },
+                finish_reason: null,
+              }],
+            });
           });
         }
         writeSse(res, {
@@ -370,6 +408,10 @@ async function handleChat(req, res, key) {
       store.logEntry({
         kind: "chat", accountId: account.id, keyId: key?.id, model: result.model || model,
         stream, tokens, ok: true,
+        // Shape only: enough to diagnose a silent stop without storing text.
+        msgs: msgCount, tools: toolCount, lastRole, toolMsgs: hasToolMsgs,
+        chars: promptChars, calls: result.toolCalls?.length || 0,
+        textLen: (result.text || "").length, completed: result.completed !== false,
         prompt: store.getState().settings.logBodies ? oa.historyFrom(body).message.slice(0, 500) : "",
       });
       // The run wrote new facts into the upstream memory; clear them again so
@@ -395,6 +437,8 @@ async function handleChat(req, res, key) {
       store.recordUsage({ accountId: account.id, keyId: key?.id, failed: true });
       store.logEntry({
         kind: "chat", accountId: account.id, keyId: key?.id, model, stream, ok: false,
+        msgs: msgCount, tools: toolCount, lastRole, toolMsgs: hasToolMsgs,
+        chars: promptChars,
         error: err?.message || String(err), status: err?.status || 0,
       });
 

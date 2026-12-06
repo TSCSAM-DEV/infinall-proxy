@@ -321,6 +321,33 @@ async function main() {
     r = await chat({ ...toolReq, tool_choice: "none", messages: [{ role: "user", content: "Weather in Tehran?" }] }, key);
     check("tool_choice none suppresses tool calls", !r.json?.choices?.[0]?.message?.tool_calls);
 
+    // ---- the streamed shape must match the OpenAI spec -----------------
+    // A strict client accumulates tool-call arguments across frames and treats
+    // a delta that carries content as a text answer. The opening delta used to
+    // send content: "", and the whole argument JSON arrived in one frame, so a
+    // strict client could see an empty text answer and drop the call.
+    const sse = await chat({ model: "auto", stream: true, messages: [{ role: "user", content: "Weather in Tehran?" }], tools: toolReq.tools }, key, { stream: true });
+    const frames = sse.chunks.filter((c) => c !== "[DONE]").map((c) => { try { return JSON.parse(c); } catch { return null; } }).filter(Boolean);
+    const first = frames[0]?.choices?.[0]?.delta || {};
+    check("the opening delta carries the role and no content",
+      first.role === "assistant" && !("content" in first), JSON.stringify(first));
+    const tcFrames = frames.flatMap((f) => f.choices?.[0]?.delta?.tool_calls || []);
+    check("the call is announced with an id and name", tcFrames.some((c) => c.id && c.function?.name),
+      JSON.stringify(tcFrames).slice(0, 200));
+    check("the arguments arrive in a separate frame", tcFrames.some((c) => typeof c.function?.arguments === "string" && c.function.arguments.length > 0),
+      JSON.stringify(tcFrames).slice(0, 200));
+    // Accumulate the way the SDK does and require a usable call.
+    const acc = [];
+    for (const c of tcFrames) {
+      const i = c.index ?? 0;
+      acc[i] ||= { id: "", name: "", args: "" };
+      if (c.id) acc[i].id = c.id;
+      if (c.function?.name) acc[i].name = c.function.name;
+      if (typeof c.function?.arguments === "string") acc[i].args += c.function.arguments;
+    }
+    check("a strict accumulator rebuilds the call", acc.filter(Boolean).every((c) => c.id && c.name && (() => { try { JSON.parse(c.args); return true; } catch { return false; } })()),
+      JSON.stringify(acc).slice(0, 200));
+
     // ---- a cut-short run is not a finished answer -----------------------
     // The service sometimes ends a run with run_end status "interrupted" after
     // producing partial text. Reporting that as finish_reason "stop" made the

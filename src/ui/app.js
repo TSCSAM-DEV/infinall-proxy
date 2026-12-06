@@ -337,15 +337,29 @@ async function loadLogs() {
     const { logs } = await api(`logs?limit=${limit}`);
     const d = state.data;
     const byId = Object.fromEntries((d?.accounts || []).map((a) => [a.id, a.label || a.email]));
-    $("#logsTable tbody").innerHTML = logs.map((l) => `<tr>
+    $("#logsTable tbody").innerHTML = logs.map((l) => {
+      // A silent stop is only diagnosable with the request shape: how many
+      // messages, whether tools were attached, what the last turn was, and
+      // whether the reply carried text or a call.
+      const shape = [
+        l.msgs !== undefined ? `${l.msgs} msg` : "",
+        l.tools !== undefined ? `${l.tools} tools` : "",
+        l.lastRole ? `last ${l.lastRole}` : "",
+        l.toolMsgs ? "tool result" : "",
+        l.calls !== undefined ? `${l.calls} call` : "",
+        l.textLen !== undefined ? `${l.textLen} ch` : "",
+      ].filter(Boolean).join(" · ");
+      const detail = l.error || l.prompt || "";
+      return `<tr>
       <td class="muted">${new Date(l.at).toLocaleTimeString("en-US")}</td>
       <td>${escapeHtml(byId[l.accountId] || "—")}</td>
       <td class="mono" style="font-size:11.5px">${escapeHtml(l.model || "—")}</td>
       <td class="num">${l.tokens ? num(l.tokens) : "—"}</td>
-      <td>${l.ok ? '<span class="pill ok">OK</span>' : '<span class="pill err">Error</span>'}</td>
+      <td>${l.truncated ? '<span class="pill warn">Cut short</span>' : l.ok ? '<span class="pill ok">OK</span>' : '<span class="pill err">Error</span>'}</td>
       <td class="muted" style="max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
-        ${escapeHtml(l.error || l.prompt || "")}</td>
-    </tr>`).join("");
+        ${escapeHtml(detail || shape)}</td>
+    </tr>`;
+    }).join("");
     $("#logsEmpty").hidden = logs.length > 0;
     $("#logsTable").hidden = logs.length === 0;
   } catch (err) {
