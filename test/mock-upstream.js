@@ -14,6 +14,7 @@ const state = {
   chatCalls: [],
   failNextChat: 0,
   revokeRefresh: false,
+  truncateNext: 0,
   denyNextTools: 0,
   memories: [],
 };
@@ -202,12 +203,17 @@ const server = http.createServer(async (req, res) => {
 
     const runId = "run-" + (++seq);
     const delta = toolReply || `پاسخ آزمایشی از ${a.email} درباره «${message.slice(0, 40)}»`;
+    // `truncateNext` simulates the service cutting a run short: it sends a
+    // run_end with a status other than done/completed, which the proxy must
+    // report as a truncated answer rather than a finished one.
+    const endStatus = state.truncateNext > 0 ? "interrupted" : "completed";
+    if (state.truncateNext > 0) state.truncateNext -= 1;
     const events = [
       { type: "model", model },
       { type: "thinking", text: "بررسی درخواست…" },
       ...chunkString(delta),
       { type: "credits", used: 7 },
-      { type: "run_end", status: "completed" },
+      { type: "run_end", status: endStatus },
     ];
     state.runs.set(runId, { email: a.email, events, cursor: 0, done: false });
     // The real service answers 201 Created here; the proxy must accept it.

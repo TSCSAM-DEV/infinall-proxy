@@ -321,6 +321,21 @@ async function main() {
     r = await chat({ ...toolReq, tool_choice: "none", messages: [{ role: "user", content: "Weather in Tehran?" }] }, key);
     check("tool_choice none suppresses tool calls", !r.json?.choices?.[0]?.message?.tool_calls);
 
+    // ---- a cut-short run is not a finished answer -----------------------
+    // The service sometimes ends a run with run_end status "interrupted" after
+    // producing partial text. Reporting that as finish_reason "stop" made the
+    // harness treat the fragment as the whole result and stop mid-task, with
+    // nothing in the log to explain it.
+    mockState().truncateNext = 1;
+    r = await chat({ model: "auto", messages: [{ role: "user", content: "long task" }] }, key);
+    check("a cut-short run is reported as truncated", r.json?.choices?.[0]?.finish_reason === "length",
+      JSON.stringify(r.json?.choices?.[0]).slice(0, 160));
+    check("the partial text is still returned", String(r.json?.choices?.[0]?.message?.content || "").length > 0);
+    const truncRows = (await api("logs?limit=5")).data?.logs || [];
+    check("the truncation is logged", truncRows.some((l) => l.truncated === true),
+      JSON.stringify(truncRows[0] || {}).slice(0, 200));
+    mockState().truncateNext = 0;
+
     // ---- a refusal is retried ------------------------------------------
     // The live service sometimes answers "I don't have that tool". A harness
     // would stall, so the proxy retries once and must still return the call.

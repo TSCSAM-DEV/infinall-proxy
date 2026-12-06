@@ -356,6 +356,15 @@ async function handleChat(req, res, key) {
       }
 
       pool.noteSuccess(account, { tokens, model: result.model || model });
+      if (result.truncated) {
+        // A cut-short run is logged, so "it stopped with no log" cannot happen
+        // again: the reason is recorded even though the request succeeded.
+        store.logEntry({
+          kind: "chat", accountId: account.id, keyId: key?.id, model: result.model || model,
+          stream, tokens, ok: true, truncated: true,
+          error: result.truncationReason || "the reply was cut short upstream",
+        });
+      }
       store.recordUsage({ accountId: account.id, keyId: key?.id, tokens });
       store.touchApiKey(key, tokens);
       store.logEntry({

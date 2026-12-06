@@ -484,10 +484,23 @@ export async function runChat({ account, body, model, signal, emit, onActivity, 
             : "";
           break;
         }
-        case "run_end":
+        case "run_end": {
           sawRunEnd = true;
-          completed = ev.status !== "interrupted";
+          // The service uses several values here: done and completed mean the
+          // run finished on its own. Anything else — interrupted, cancelled,
+          // stopped, failed, or a status this proxy has never seen — means the
+          // answer was cut short. Treating an unknown status as success is what
+          // made a truncated run look finished: the harness received
+          // finish_reason "stop" and stopped, with nothing in the log.
+          const status = String(ev.status || "").toLowerCase();
+          const finished = status === "done" || status === "completed" || status === "";
+          completed = finished;
+          if (!finished && !failure) {
+            failureCode = "upstream_truncated";
+            failure = `the reply was cut short upstream (${status || "no status"})`;
+          }
           return true;
+        }
         default:
           break;
       }
@@ -519,6 +532,12 @@ export async function runChat({ account, body, model, signal, emit, onActivity, 
       retryable: true,
     });
   }
+
+  // A run that was cut short after producing text is not a finished answer.
+  // The partial text is still worth returning, but the finish reason has to say
+  // it was truncated, or the harness treats the fragment as the whole result
+  // and moves on. That is the "stopped mid-task with no log" symptom.
+  const truncated = failureCode === "upstream_truncated";
 
   // The service is not consistent about the closing event: some runs end with
   // a typed run_end, others just stop after [DONE]. A stream that finished
@@ -563,6 +582,8 @@ export async function runChat({ account, body, model, signal, emit, onActivity, 
     model: routedModel,
     credits,
     completed,
+    truncated,
+    truncationReason: truncated ? failure : "",
     sources,
     conversationId,
   };
