@@ -28,6 +28,10 @@ cp -a "$SRC/package.json" "$PKG/package.json"
 # --- launchers -----------------------------------------------------------
 cp -a "$SRC/windows/start.bat" "$PKG/start.bat"
 cp -a "$SRC/windows/start-background.bat" "$PKG/start-background.bat"
+# The startup guard is part of the application surface: it holds the port
+# check, the stale-instance replacement and the runtime probe that keep a
+# Windows install from silently serving an old build.
+cp -a "$SRC/windows/preflight.js" "$PKG/preflight.js"
 
 # --- docs ----------------------------------------------------------------
 cp -a "$SRC/README.md" "$PKG/README.md"
@@ -43,14 +47,17 @@ Infinall Proxy for Windows
 
 Double-click start.bat.
 
-On the first run it checks for Node.js. If Node.js is missing, it downloads a
-portable copy into a "node" folder next to this file. Nothing is installed
-system-wide and no administrator rights are needed.
+On the first run it checks for a Node.js that can actually run this build. If
+none is found, it downloads a portable copy into a "node" folder next to this
+file. Nothing is installed system-wide and no administrator rights are needed.
 
 The panel opens automatically at http://127.0.0.1:8787/panel
 
 Your data (accounts, keys, logs) lives in:
     %APPDATA%\infinall-proxy
+
+If an older copy of the proxy is still running from another folder, the
+launcher stops it and starts this one, so the panel always shows this version.
 
 To keep it running in the background after closing the window, use
 start-background.bat instead. Stop it again with:

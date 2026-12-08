@@ -1,6 +1,6 @@
 {
   "name": "infinall-proxy",
-  "version": "2.0.6",
+  "version": "2.0.7",
   "private": true,
   "license": "MIT",
   "description": "Multi-account, web-panel proxy for infinall.ai with an OpenAI-compatible API",
@@ -13,6 +13,7 @@
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
     "test": "node test/tools.js && node test/e2e.js",
-    "audit": "node test/tool-audit.js"
+    "audit": "node test/tool-audit.js",
+    "artifact": "node test/artifact.js"
   }
 }
