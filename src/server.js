@@ -246,21 +246,90 @@ async function handleChat(req, res, key) {
   let lastErr = null;
   const retryOthers = store.getState().settings.retryOtherAccounts !== false;
 
-  for (const account of ordered) {
-    if (!(await pool.warm(account))) {
-      if (account.needsReauth) {
-        lastErr = new up.UpstreamError(
-          `${account.label || account.email || account.id}: sign-in expired, add the account again`,
-          { status: 401, code: "account_needs_reauth", kind: "auth" },
-        );
-      }
-      continue;
-    }
+  // A heavy project sends several requests at once. The upstream answers 429 to
+  // the surplus, and that answer is temporary: the same request a second later
+  // succeeds. Returning it to the caller turned a busy moment into a failed
+  // task, which is what made this proxy unusable under load. So a temporary
+  // failure walks the whole pool first, then waits and walks it again a few
+  // times; only when every account is still refusing does the caller see 429.
+  //
+  // The wait is bounded (about a minute) so a genuinely saturated service
+  // produces an honest error instead of an endless hang, and so a client's own
+  // timeout is not the first thing that fires.
+  const RETRY_ROUNDS = 4;
+  const RETRY_BACKOFF_MS = [1500, 4000, 9000, 18_000];
+  const retryDeadline = Date.now() + 90_000;
 
-    pool.acquire(account);
-    let headersSent = false;
-    let ping = null;
-    try {
+  // A 429 from the upstream arrives as an ordinary HTTP error with code
+  // HTTP_429; the pool classifies it as "rate". Both forms count.
+  const isTemporary = (err) => {
+    if (!err) return false;
+    // A stall already waited the full idle budget. Retrying it multiplies the
+    // wait for the same outcome, so it is not part of the retry rounds: the
+    // caller gets the honest error instead of a four-minute silence.
+    if (err.code === "upstream_stalled") return false;
+    if (err.kind === "rate") return true;
+    if (err.code === "upstream_busy") return true;
+    if (err.status === 429 || err.status === 408) return true;
+    if (err.status === 0) return true;                    // network / timeout
+    if (err.status >= 500) return true;
+    return false;
+  };
+
+  // When the client goes away, the upstream run must be abandoned. Without
+  // this the proxy kept streaming to a closed socket and held the account's
+  // concurrency slot until the upstream finished — a client timeout then
+  // starved the pool, so every later request queued behind work nobody wanted.
+  // That is how one timeout turned into "everything fails".
+  //
+  // A response that ended normally also closes its socket, so the guard is
+  // "closed while not finished". All three events are watched because a client
+  // that times out may surface as any of them depending on how far the response
+  // had got and which side noticed first.
+  const abort = new AbortController();
+  let finished = false;
+  const onClientGone = () => { if (!finished) abort.abort(); };
+  req.on("aborted", onClientGone);
+  req.on("close", onClientGone);
+  res.on("close", onClientGone);
+  res.on("finish", () => { finished = true; });
+
+  for (let round = 0; round < RETRY_ROUNDS; round += 1) {
+    if (abort.signal.aborted) break;
+    let sawTemporary = false;
+
+    for (const account of ordered) {
+      if (abort.signal.aborted) break;
+      if (!(await pool.warm(account))) {
+        if (account.needsReauth) {
+          lastErr = new up.UpstreamError(
+            `${account.label || account.email || account.id}: sign-in expired, add the account again`,
+            { status: 401, code: "account_needs_reauth", kind: "auth" },
+          );
+        }
+        continue;
+      }
+
+      // Never exceed PER_ACCOUNT_CONCURRENCY. Sorting alone let every request
+      // through at once, which is what produced the 429s in the first place.
+      // The wait honours the client's abort: a caller that has gone away must
+      // not hold a queue slot until the deadline.
+      const gotSlot = await pool.waitForSlot(account, {
+        deadline: retryDeadline, signal: abort.signal,
+      });
+      if (!gotSlot) {
+        lastErr = lastErr || new up.UpstreamError(
+          "the service is handling as many requests as it accepts right now",
+          { status: 429, code: "pool_saturated", kind: "rate", retryable: true },
+        );
+        sawTemporary = true;
+        continue;
+      }
+
+      pool.acquire(account);
+      let headersSent = false;
+      let ping = null;
+      try {
       // Facts written by an earlier run are injected into this one, so the
       // upstream memory is emptied *before* the request. Clearing afterwards
       // is too late: the service records the new facts as the run finishes.
@@ -323,7 +392,10 @@ async function handleChat(req, res, key) {
         sentRole = true;
       };
 
-      const result = await oa.runChat({ account, body, model, emit, onStart, keyId: key?.id || "" });
+      const result = await oa.runChat({
+        account, body, model, emit, onStart, keyId: key?.id || "",
+        signal: abort.signal,
+      });
       const tokens = oa.estimateTokens(result.text || "");
 
       if (stream && headersSent) {
@@ -433,6 +505,19 @@ async function handleChat(req, res, key) {
       return;
     } catch (err) {
       lastErr = err;
+
+      // The caller disconnected. This is not the account's fault, so it must not
+      // count against it, be logged as a failure, or be retried for a client
+      // that is no longer there. The slot is released by the finally block.
+      if (err?.code === "client_gone") {
+        store.logEntry({
+          kind: "chat", accountId: account.id, keyId: key?.id, model, stream, ok: false,
+          status: 499, msgs: msgCount, tools: toolCount, lastRole, toolMsgs: hasToolMsgs,
+          chars: promptChars, error: "the caller disconnected before the reply finished",
+        });
+        return;
+      }
+
       pool.noteFailure(account, err);
       store.recordUsage({ accountId: account.id, keyId: key?.id, failed: true });
       store.logEntry({
@@ -445,31 +530,69 @@ async function handleChat(req, res, key) {
       if (headersSent) {
         // Bytes are already on the wire; the only honest option is to report
         // the failure inside the stream and close it.
-        if (retryOthers) {
-          // Nothing more can be delivered for this response.
-        }
         writeSse(res, { error: { message: err?.message || "upstream failed", type: "upstream_error" } });
         res.write("data: [DONE]\n\n");
         res.end();
         return;
       }
-      if (!retryOthers) break;
+      if (!retryOthers) {
+        // The operator turned off failover: this error is final.
+        round = RETRY_ROUNDS;
+        break;
+      }
+      if (isTemporary(err)) {
+        sawTemporary = true;
+      } else {
+        // A permanent error (bad input, dead auth) will not improve by trying
+        // again; stop walking the pool for this round.
+        break;
+      }
     } finally {
       if (ping) clearInterval(ping);
       pool.release(account);
     }
   }
 
-  // Every account was tried. The message has to say what actually happened,
-  // because "all accounts failed" tells the caller nothing about whether to
-  // retry, add an account, or wait.
+    // Nothing temporary happened: the pool either answered or hit a permanent
+    // error, so there is nothing to wait for.
+    if (!sawTemporary) break;
+    if (Date.now() > retryDeadline) break;
+    if (round < RETRY_ROUNDS - 1) {
+      const wait = RETRY_BACKOFF_MS[Math.min(round, RETRY_BACKOFF_MS.length - 1)];
+      // Report progress so a client with its own timeout knows the request is
+      // alive rather than stalled.
+      if (stream && !res.headersSent) {
+        try { res.setHeader("Retry-After", String(Math.ceil(wait / 1000))); } catch {}
+      }
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+
+  // Every account was tried, in every round. The message has to say what
+  // actually happened, because "all accounts failed" tells the caller nothing
+  // about whether to retry, add an account, or wait.
   const code = lastErr?.code || "upstream_error";
+  const everyAccountRateLimited = Boolean(lastErr)
+    && (lastErr.kind === "rate" || lastErr.status === 429);
   const message = code === "upstream_empty"
     ? "the service produced no output for this request; try again"
-    : code === "upstream_busy"
-      ? "every account is busy upstream right now; try again in a moment"
-      : lastErr?.message || "all accounts failed";
-  bad(res, lastErr?.status && lastErr.status >= 400 && lastErr.status < 500 ? lastErr.status : 502, message, code);
+    : everyAccountRateLimited
+      ? "the service is rate limiting every account right now; try again in a moment"
+      : code === "upstream_busy"
+        ? "every account is busy upstream right now; try again in a moment"
+        : lastErr?.message || "all accounts failed";
+  const status = everyAccountRateLimited
+    ? 429
+    : lastErr?.status && lastErr.status >= 400 && lastErr.status < 500 ? lastErr.status : 502;
+  if (everyAccountRateLimited) {
+    store.logEntry({
+      kind: "chat", keyId: key?.id, model, stream, ok: false,
+      msgs: msgCount, tools: toolCount, lastRole, toolMsgs: hasToolMsgs,
+      chars: promptChars, status: 429,
+      error: "every account is rate limited upstream (HTTP 429)",
+    });
+  }
+  bad(res, status, message, everyAccountRateLimited ? "rate_limited_upstream" : code);
 }
 
 // ---------------------------------------------------------------------------
@@ -511,6 +634,10 @@ async function adminRoute(req, res, url) {
         const r = await up.clearMemories(a);
         found += r.found;
         removed += r.removed;
+        // The sweep caches "this account has no memories" for a minute. After an
+        // explicit clear the cache must go, or the panel would report an empty
+        // list while the next request still reads whatever is there.
+        up.forgetMemoryCache(a.id);
       } catch {}
     }
     return json(res, 200, { ok: true, found, removed });

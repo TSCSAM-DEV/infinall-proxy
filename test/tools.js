@@ -146,6 +146,57 @@ check("one key maps to one conversation", k1 === k2);
 check("a different key maps to a different conversation", k1 !== k3);
 check("an explicit conversation_id wins", k4 !== k1);
 
+// --- history budget --------------------------------------------------------
+// A heavy project appends a tool result per step. Sending all of it made the
+// upstream take a minute or more and then answer briefly or not at all, which is
+// the "timeout instead of an answer" symptom on real projects. The history must
+// be capped while the newest turn survives intact.
+import { historyFrom } from "../src/openai.js";
+
+const huge = "x".repeat(900_000);
+const bigBody = {
+  messages: [
+    { role: "user", content: "start the task" },
+    { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "c1", content: huge },
+    { role: "user", content: "now finish it" },
+  ],
+};
+const h = historyFrom(bigBody);
+const totalChars = h.history.reduce((n, e) => n + e.content.length, 0) + h.message.length;
+check("a huge tool result is clipped", totalChars < 500_000, `total ${totalChars}`);
+check("the newest user turn is kept whole", h.message.includes("now finish it"), h.message.slice(0, 120));
+check("the clip is marked, not silent", JSON.stringify(h).includes("omitted by the proxy"),
+  String(h.history[0]?.content || "").slice(0, 160));
+check("the head of a clipped result survives",
+  h.history.some((e) => e.content.includes("xxxx")), JSON.stringify(h.history.map((e) => e.content.slice(0, 20))));
+
+// Many moderate entries must also stay under the cap, newest first.
+const longConvo = [{ role: "user", content: "begin" }];
+for (let i = 0; i < 200; i += 1) {
+  longConvo.push({ role: "user", content: `step ${i} ` + "y".repeat(5000) });
+  longConvo.push({ role: "assistant", content: `done ${i} ` + "z".repeat(5000) });
+}
+longConvo.push({ role: "user", content: "final question" });
+const h2 = historyFrom({ messages: longConvo });
+const total2 = h2.history.reduce((n, e) => n + e.content.length, 0) + h2.message.length;
+check("a long conversation stays under the cap", total2 < 500_000, `total ${total2}`);
+check("the final question is preserved", h2.message.includes("final question"));
+check("the newest kept entry is newer than the oldest", h2.history.length > 0
+  && Number(/(\d+)/.exec(h2.history[h2.history.length - 1].content)?.[1] || 0)
+     > Number(/(\d+)/.exec(h2.history[0].content)?.[1] || 0),
+  `${h2.history[0]?.content.slice(0, 30)} .. ${h2.history[h2.history.length - 1]?.content.slice(0, 30)}`);
+
+// A small conversation must not be touched at all.
+const small = historyFrom({ messages: [
+  { role: "user", content: "hello" },
+  { role: "assistant", content: "hi" },
+  { role: "user", content: "bye" },
+] });
+check("a small conversation is unchanged",
+  small.history.length === 2 && !JSON.stringify(small).includes("omitted"),
+  JSON.stringify(small.history));
+
 // --- failed tool results ---------------------------------------------------
 // A failed call must name the valid tools, or the model repeats the same wrong
 // name until it gives up.

@@ -13,6 +13,8 @@ const state = {
   runs: new Map(),
   chatCalls: [],
   failNextChat: 0,
+  burst429: 0,
+  always429: false,
   revokeRefresh: false,
   truncateNext: 0,
   denyNextTools: 0,
@@ -173,6 +175,26 @@ const server = http.createServer(async (req, res) => {
       state.failNextChat -= 1;
       return json(res, 429, { message: "Too many requests", errorCode: "RATE_LIMITED" });
     }
+
+    // The live service answers a burst with exactly this body: an ordinary HTTP
+    // 429 whose code is HTTP_429 and whose message is "Http Exception". It is
+    // temporary — the same request a second later succeeds — so the proxy is
+    // expected to retry rather than surface it.
+    //
+    // The attempt is recorded before the refusal so a test can prove the retry
+    // really reached the upstream more than once.
+    state.chatCalls.push({ email: a.email, refused: true });
+    if (state.burst429 > 0) {
+      state.burst429 -= 1;
+      return json(res, 429, { message: "Http Exception", code: "HTTP_429" });
+    }
+
+    // A permanently rate-limited upstream: every attempt is refused, which must
+    // reach the caller as a 429 with a clear reason rather than a 502.
+    if (state.always429) {
+      return json(res, 429, { message: "Http Exception", code: "HTTP_429" });
+    }
+    state.chatCalls.pop();
 
     // multipart form
     const ct = String(req.headers["content-type"] || "");

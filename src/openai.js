@@ -241,6 +241,31 @@ export function historyFrom(body) {
     return { history: [], message: system || "", system };
   }
 
+  // A heavy project grows without bound: a coding agent appends a tool result
+  // per step, and a single file dump can be hundreds of kilobytes. Sending all
+  // of it made the upstream take a minute or more, then answer briefly or not at
+  // all — the "timeout or any error instead of an answer" symptom. The history
+  // is therefore capped, newest first: the recent turns are what the model
+  // needs, and the older ones only add latency.
+  //
+  // Each entry is also clipped, because one enormous tool result is enough to
+  // blow the budget on its own. The clipping keeps the head and the tail of a
+  // result: the beginning usually says what it is, and the end carries the error
+  // or the last lines of a file.
+  const MAX_HISTORY_CHARS = Number.parseInt(process.env.INFPROXY_MAX_HISTORY_CHARS, 10) || 400_000;
+  const MAX_ENTRY_CHARS = Math.min(
+    Number.parseInt(process.env.INFPROXY_MAX_ENTRY_CHARS, 10) || 40_000,
+    MAX_HISTORY_CHARS,
+  );
+
+  const clip = (text, limit = MAX_ENTRY_CHARS) => {
+    if (text.length <= limit) return text;
+    const head = Math.floor(limit * 0.7);
+    const tailPart = limit - head;
+    const dropped = text.length - limit;
+    return `${text.slice(0, head)}\n\n[... ${dropped} characters omitted by the proxy ...]\n\n${text.slice(-tailPart)}`;
+  };
+
   const history = [];
   for (let i = 0; i < lastUser; i++) {
     const m = rest[i];
@@ -259,7 +284,7 @@ export function historyFrom(body) {
       role = "user";
     }
     if (!content) continue;
-    history.push({ role, content, pinned: false });
+    history.push({ role, content: clip(content), pinned: false });
   }
 
   // Everything from the last user turn onward is the live message, including
@@ -297,15 +322,46 @@ export function historyFrom(body) {
     liveStart -= 1;
   }
 
-  const live = tail.slice(liveStart).map((e) => e.text).join("\n\n");
-  for (let i = 0; i < liveStart; i++) {
+  // A heavy project grows without bound: a coding agent appends a tool result
+  // per step, and a single file dump can be hundreds of kilobytes. Sending all
+  // of it made the upstream take a minute or more, then answer briefly or not at
+  // all — the "timeout or any error instead of an answer" symptom. The history
+  // is therefore capped, newest first: the recent turns are what the model
+  // needs, and the older ones only add latency.
+  //
+  // Each entry is also clipped, because one enormous tool result is enough to
+  // blow the budget on its own. The clipping keeps the head and the tail of a
+  // result: the beginning usually says what it is, and the end carries the error
+  // or the last lines of a file.
+  const live = clip(tail.slice(liveStart).map((e) => e.text).join("\n\n"), MAX_HISTORY_CHARS);
+  let budget = MAX_HISTORY_CHARS - live.length;
+  const kept = [];
+  for (let i = liveStart - 1; i >= 0; i--) {
     const text = tail[i].text.trim();
     if (!text) continue;
+    const clipped = clip(text);
+    if (clipped.length > budget) break;
+    budget -= clipped.length;
     // A tool result answers the assistant, so it is attributed to the assistant
     // and never to the user; replayed as user text it reads like an injection.
     const role = tail[i].kind === "user" ? "user" : "assistant";
-    history.push({ role, content: text, pinned: false });
+    kept.unshift({ role, content: clipped, pinned: false });
   }
+  history.push(...kept);
+
+  // The loop above already capped each entry; the total has to be capped too,
+  // because a long agent run produces hundreds of them. The newest turns are
+  // the ones the model needs, so the budget is spent from the end backwards.
+  const capped = [];
+  let remaining = budget;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const entry = history[i];
+    if (entry.content.length > remaining) break;
+    remaining -= entry.content.length;
+    capped.unshift(entry);
+  }
+  history.length = 0;
+  history.push(...capped);
 
   // A mid-loop turn carries only a tool result. Without the original request
   // nearby, the model sees a message labelled as system instructions that
@@ -429,7 +485,7 @@ export async function runChat({ account, body, model, signal, emit, onActivity, 
   const wantsTools = functionTools(body).length > 0 && toolChoice(body).mode !== "none";
   const filter = wantsTools && emit ? makeToolFilter(emit) : null;
 
-  await streamRun(account, runId, {
+  const streamOutcome = await streamRun(account, runId, {
     signal,
     onEvent: (ev) => {
       if (typeof ev === "string") {
@@ -510,6 +566,16 @@ export async function runChat({ account, body, model, signal, emit, onActivity, 
 
   // Flush whatever prose the filter still holds once the run has ended.
   filter?.end();
+
+  // The caller went away. Returning normally here made the server treat an
+  // abandoned request as a finished one: it held the account's concurrency slot
+  // and the upstream run kept going for nobody. A distinct error lets the
+  // caller drop the run and free the slot at once.
+  if (streamOutcome?.aborted || signal?.aborted) {
+    throw new UpstreamError("the caller went away", {
+      status: 499, code: "client_gone", kind: "client", retryable: false,
+    });
+  }
 
   // A run that ends with no text, no tool call and no error is not an empty
   // answer: the service opened a run, sent a context and a model event, then

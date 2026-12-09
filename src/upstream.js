@@ -481,10 +481,36 @@ export async function* sseFrames(body, signal) {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+
+  // reader.read() blocks until the upstream sends bytes. Checking
+  // signal.aborted between reads therefore never fires while the service is
+  // quiet: an aborted request stayed parked on that read, kept its socket and
+  // its concurrency slot, and the client that had gone away was never noticed.
+  let onAbort = null;
+  if (signal) {
+    onAbort = () => { reader.cancel().catch(() => {}); };
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
+
+  // The read is also raced against the abort. Cancelling the reader alone is not
+  // enough: when this generator is parked inside read(), the cancel resolves the
+  // pending read without surfacing an error to the consumer's for-await, so the
+  // loop sat there until the upstream happened to send something. Racing makes
+  // the abort win at once, which is what actually frees the request.
+  const abortPromise = signal
+    ? new Promise((resolve) => {
+      if (signal.aborted) resolve({ aborted: true });
+      else signal.addEventListener("abort", () => resolve({ aborted: true }), { once: true });
+    })
+    : null;
+
   try {
     for (;;) {
       if (signal?.aborted) return;
-      const { value, done } = await reader.read();
+      const pending = reader.read();
+      const { value, done } = abortPromise ? await Promise.race([pending, abortPromise]) : await pending;
+      if (signal?.aborted) { pending.catch(() => {}); return; }
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       let idx;
@@ -515,6 +541,15 @@ export async function* sseFrames(body, signal) {
       }
     }
   } finally {
+    if (signal && onAbort) signal.removeEventListener?.("abort", onAbort);
+    // Cancel the body, not just stop reading it. Stopping the read left the
+    // socket open, so the upstream kept generating for a client that had already
+    // gone; that held the account's concurrency slot and starved the pool after
+    // a single client timeout.
+    //
+    // Not awaited on purpose: this generator can be suspended at a yield while
+    // the consumer waits on next(), and awaiting here then blocks the unwind
+    // that is supposed to deliver the abort.
     reader.cancel().catch(() => {});
   }
 }
@@ -529,7 +564,7 @@ export async function streamRun(account, runId, { onEvent, signal, after = 0 } =
   const deadline = Date.now() + (config.chatTimeoutMs || 20 * 60_000);
 
   while (!done) {
-    if (signal?.aborted) return;
+    if (signal?.aborted) return { aborted: true };
     if (Date.now() > deadline) {
       throw new UpstreamError("the reply took too long to finish", {
         status: 504, kind: "network", retryable: false,
@@ -541,12 +576,29 @@ export async function streamRun(account, runId, { onEvent, signal, after = 0 } =
 
     let res;
     try {
+      // The wait for the response headers is part of the silence a user sees.
+      // A busy upstream can take minutes to send the first byte; without this
+      // bound the only limit was the 180s fetch timeout, which is far longer
+      // than a client will wait, so the client gave up first and the request
+      // looked like a hang. The idle budget applies here as well.
+      const headerBudget = Math.min(config.idleTimeoutMs, 180_000);
       res = await fetch(`${config.chatBase}/api/runs/${encodeURIComponent(runId)}/events?after=${cursor}`, {
         headers: { ...baseHeaders(headers), Authorization: `Bearer ${token}`, Cookie: account.tokens.cookies || "" },
-        signal: AbortSignal.any([signal, AbortSignal.timeout(180_000)].filter(Boolean)),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(headerBudget)].filter(Boolean)),
       });
     } catch (err) {
-      if (signal?.aborted) return;
+      // The caller went away: no reconnect, no retry, no further fetch. This
+      // check must come first, because the abort surfaces as an AbortError and
+      // would otherwise be counted as a lost connection and retried — which is
+      // exactly how an abandoned request kept a fetch open for minutes.
+      // A header wait that ran out is the same stall as a silent stream, and it
+      // must be reported as such rather than retried into another long wait.
+      if (err?.name === "TimeoutError") {
+        throw new UpstreamError(
+          `the service did not answer within ${Math.round(config.idleTimeoutMs / 1000)}s`,
+          { status: 504, kind: "network", retryable: true, code: "upstream_stalled" },
+        );
+      }
       attempts += 1;
       if (attempts > 6) throw new UpstreamError("lost the connection to the reply", { status: 0, kind: "network" });
       await sleep(Math.min(1000 * attempts, 5000));
@@ -628,7 +680,9 @@ export async function streamRun(account, runId, { onEvent, signal, after = 0 } =
     } else {
       idleRounds = 0;
     }
+    if (signal?.aborted) return { aborted: true };
   }
+  return { aborted: false };
 }
 
 function sleep(ms) {

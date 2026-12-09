@@ -49,10 +49,70 @@ export function release(account) {
   const n = (active.get(account.id) || 1) - 1;
   if (n <= 0) active.delete(account.id);
   else active.set(account.id, n);
+  // Hand the freed slot to the next waiter, which takes it without a timer
+  // tick. Without this a freed slot sat idle until the next poll.
+  const waiters = slots.get(account.id);
+  if (waiters?.length) {
+    const next = waiters.shift();
+    if (!waiters.length) slots.delete(account.id);
+    next();
+  }
 }
 
 export function inflight(accountId) {
   return active.get(accountId) || 0;
+}
+
+// slots holds the queue of requests waiting for a free slot on an account.
+const slots = new Map(); // accountId -> array of resolvers
+
+// waitForSlot blocks until the account has room under PER_ACCOUNT_CONCURRENCY.
+// Ordering alone is not a limit: without this, every request in a heavy project
+// reached the upstream at once, the service answered 429 to the surplus, and
+// those requests failed even though a retry a moment later would have succeeded.
+//
+// The wait is a real queue rather than a poll: release() hands the slot straight
+// to the next waiter, so a freed slot is used immediately instead of after the
+// next timer tick. It is still bounded, and it aborts with the client, so a
+// saturated pool produces an answer or an honest error instead of a hang.
+export async function waitForSlot(account, { deadline = 0, signal } = {}) {
+  const limit = Math.max(1, config.perAccountConcurrency);
+  if ((active.get(account.id) || 0) < limit) return true;
+  if (signal?.aborted) return false;
+
+  return new Promise((resolve) => {
+    const queue = slots.get(account.id) || [];
+    if (!slots.has(account.id)) slots.set(account.id, queue);
+
+    let settled = false;
+    const finish = (granted) => {
+      if (settled) return;
+      settled = true;
+      const list = slots.get(account.id);
+      if (list) {
+        const i = list.indexOf(entry);
+        if (i >= 0) list.splice(i, 1);
+        if (!list.length) slots.delete(account.id);
+      }
+      clearTimeout(timer);
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve(granted);
+    };
+
+    // release() calls this when a slot really opened, so it is granted then.
+    const entry = () => finish(true);
+    const onAbort = () => finish(false);
+
+    // The deadline is a safety net, never a grant: reporting "slot available"
+    // while the account is still full would let the limit be exceeded.
+    const timer = setTimeout(() => {
+      finish((active.get(account.id) || 0) < limit);
+    }, deadline ? Math.max(50, deadline - Date.now()) : 120_000);
+    timer.unref?.();
+
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+    queue.push(entry);
+  });
 }
 
 // candidates filters the pool for a request. When the caller names accounts
@@ -84,7 +144,13 @@ export function hasUsableAccount(opts) {
 export function classify(err) {
   if (!(err instanceof UpstreamError)) return { cooldownMs: 0, fatal: false };
   if (err.kind === "auth") return { cooldownMs: config.authCooldownMs, fatal: true };
-  if (err.kind === "rate") return { cooldownMs: config.rateLimitCooldownMs, fatal: false };
+  if (err.kind === "rate") {
+    // A burst 429 means "too many at once", not "this account is spent". Cooling
+    // it for five minutes removed a working account from a pool that may have
+    // only one, so every later request failed too. A short pause is enough: the
+    // caller's retry round waits longer than this before trying again.
+    return { cooldownMs: config.transientCooldownMs, fatal: false };
+  }
   if (err.kind === "network") return { cooldownMs: config.transientCooldownMs, fatal: false };
   if (err.kind === "upstream" && err.status >= 500) {
     return { cooldownMs: config.transientCooldownMs, fatal: false };

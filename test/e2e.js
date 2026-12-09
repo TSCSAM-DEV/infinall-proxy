@@ -377,15 +377,56 @@ async function main() {
       String(r.json?.choices?.[0]?.message?.content).slice(0, 120));
     mockState().denyNextTools = 0;
 
+    // ---- a burst 429 is retried, not surfaced ---------------------------
+    // A heavy project sends several requests at once; the service refuses the
+    // surplus with HTTP 429 / "Http Exception" and accepts the same request a
+    // moment later. Returning that to the caller turned a busy moment into a
+    // failed task, which is the bug this test exists for. The first two
+    // attempts fail, the third must answer normally.
+    mockState().chatCalls.length = 0;
+    mockState().burst429 = 2;
+    r = await chat({ model: "auto", messages: [{ role: "user", content: "burst retry" }] }, key);
+    check("a burst 429 is retried until the service accepts",
+      r.status === 200 && r.json?.choices?.[0]?.finish_reason === "stop",
+      `${r.status} ${JSON.stringify(r.json).slice(0, 200)}`);
+    check("the burst really reached the upstream three times",
+      mockState().chatCalls.length === 3, String(mockState().chatCalls.length));
+    check("a retried burst is not reported as an error",
+      !r.json?.error, JSON.stringify(r.json?.error || {}));
+    mockState().burst429 = 0;
+
+    // ---- a permanently rate-limited upstream is a 429, not a 502 --------
+    // When every account is refused every time, the caller has to see 429 and
+    // a reason it can act on, and the refusal has to appear in the log.
+    mockState().always429 = true;
+    r = await chat({ model: "auto", messages: [{ role: "user", content: "always limited" }] }, key);
+    check("an exhausted upstream is reported as 429", r.status === 429, String(r.status));
+    check("the 429 carries a rate-limit code", r.json?.error?.code === "rate_limited_upstream",
+      JSON.stringify(r.json?.error || {}));
+    const rateRows = (await api("logs?limit=5")).data?.logs || [];
+    check("the exhausted upstream is logged as 429",
+      rateRows.some((l) => String(l.status) === "429" && l.ok === false),
+      JSON.stringify(rateRows[0] || {}).slice(0, 200));
+    mockState().always429 = false;
+
     // ---- the proxy is stateless about upstream memory -------------------
     // The upstream extracts facts from chats and injects them into later
     // requests across all conversations. The proxy must clear them, so a chat
     // never inherits another chat's context.
+    //
+    // The sweep caches "no memories" for a minute to stay off the hot path, so
+    // facts that appear while that cache is warm are exactly the case the cache
+    // must not hide: an explicit clear invalidates it, and a run that just
+    // finished marks the account dirty.
     mockState().memories.push({ id: "mem_1", email: "primary@example.com", category: "profile", content: "secret from an older chat" });
     mockState().memories.push({ id: "mem_2", email: "primary@example.com", category: "tools", content: "another stale fact" });
-    r = await chat({ model: "auto", messages: [{ role: "user", content: "fresh request" }] }, key);
-    check("upstream memory is cleared before a chat", mockState().memories.length === 0,
+    await api("memory", { method: "DELETE" });
+    check("an explicit clear empties the upstream memory", mockState().memories.length === 0,
       `left: ${mockState().memories.length}`);
+    mockState().memories.push({ id: "mem_3", email: "primary@example.com", category: "profile", content: "written by another client" });
+    r = await chat({ model: "auto", messages: [{ role: "user", content: "fresh request" }] }, key);
+    check("a fact from another client is cleared before the next chat",
+      mockState().memories.length === 0, `left: ${mockState().memories.length}`);
     await new Promise((res) => setTimeout(res, 300));
     check("upstream memory stays empty after a chat", mockState().memories.length === 0,
       `left: ${mockState().memories.length}`);
