@@ -252,11 +252,25 @@ export function historyFrom(body) {
   // blow the budget on its own. The clipping keeps the head and the tail of a
   // result: the beginning usually says what it is, and the end carries the error
   // or the last lines of a file.
+  //
+  // The budget is a byte budget, not a character budget. The upstream rejects a
+  // body over 512 KiB outright (measured: 524288 bytes answers 413 "That
+  // request body is too large"), and a Persian or emoji-heavy entry costs two to
+  // four bytes per character. Counting characters therefore let a payload pass
+  // the budget and still be refused upstream, which is one of the ways a heavy
+  // project produced an error instead of an answer.
   const MAX_HISTORY_CHARS = Number.parseInt(process.env.INFPROXY_MAX_HISTORY_CHARS, 10) || 400_000;
   const MAX_ENTRY_CHARS = Math.min(
     Number.parseInt(process.env.INFPROXY_MAX_ENTRY_CHARS, 10) || 40_000,
     MAX_HISTORY_CHARS,
   );
+
+  // The ceiling the upstream enforces, minus room for the tool contract, the
+  // system block and the multipart framing that travel in the same body.
+  const UPSTREAM_BODY_CEILING = 512 * 1024;
+  const BODY_HEADROOM = 64 * 1024;
+
+  const bytes = (s) => Buffer.byteLength(String(s || ""), "utf8");
 
   const clip = (text, limit = MAX_ENTRY_CHARS) => {
     if (text.length <= limit) return text;
@@ -334,14 +348,18 @@ export function historyFrom(body) {
   // result: the beginning usually says what it is, and the end carries the error
   // or the last lines of a file.
   const live = clip(tail.slice(liveStart).map((e) => e.text).join("\n\n"), MAX_HISTORY_CHARS);
-  let budget = MAX_HISTORY_CHARS - live.length;
+  // Budget in bytes, so a multi-byte payload cannot pass the check and then be
+  // refused by the upstream.
+  const ceiling = Math.max(64_000, UPSTREAM_BODY_CEILING - BODY_HEADROOM);
+  let budget = Math.min(MAX_HISTORY_CHARS, ceiling) - bytes(live);
   const kept = [];
   for (let i = liveStart - 1; i >= 0; i--) {
     const text = tail[i].text.trim();
     if (!text) continue;
     const clipped = clip(text);
-    if (clipped.length > budget) break;
-    budget -= clipped.length;
+    const cost = bytes(clipped);
+    if (cost > budget) break;
+    budget -= cost;
     // A tool result answers the assistant, so it is attributed to the assistant
     // and never to the user; replayed as user text it reads like an injection.
     const role = tail[i].kind === "user" ? "user" : "assistant";
@@ -356,8 +374,9 @@ export function historyFrom(body) {
   let remaining = budget;
   for (let i = history.length - 1; i >= 0; i--) {
     const entry = history[i];
-    if (entry.content.length > remaining) break;
-    remaining -= entry.content.length;
+    const cost = bytes(entry.content);
+    if (cost > remaining) break;
+    remaining -= cost;
     capped.unshift(entry);
   }
   history.length = 0;
@@ -394,6 +413,46 @@ export function composeMessage({ system, message, extra = "" }) {
   const instructions = [extra, system].filter(Boolean).join("\n\n");
   if (!instructions) return message;
   return `[System instructions]\n${instructions}\n\n[User]\n${message}`;
+}
+
+// trimToBodyCeiling drops the oldest history entries until the assembled body
+// fits under the upstream's 512 KiB limit.
+//
+// The per-request history budget cannot do this alone: the tool contract, the
+// system block and the live message are added after it, and their size depends
+// on the harness rather than on the conversation. Without this final check a
+// request could pass every earlier budget and still be refused with 413, which
+// is one of the ways a heavy project got an error instead of an answer.
+export const UPSTREAM_BODY_CEILING = 512 * 1024;
+const BODY_SAFETY_MARGIN = 48 * 1024;
+
+export function trimToBodyCeiling(history, { extra = "", system = "", message = "", files = [] } = {}) {
+  const bytes = (s) => Buffer.byteLength(String(s || ""), "utf8");
+  // Multipart framing, boundary strings and the other small form fields.
+  const FRAMING = 2_048;
+  const fileBytes = files.reduce((n, f) => n + (f?.blob?.size || 0), 0);
+  const fixed = bytes(composeMessage({ system, message, extra })) + fileBytes + FRAMING;
+  const limit = UPSTREAM_BODY_CEILING - BODY_SAFETY_MARGIN;
+
+  // JSON encoding escapes quotes and backslashes, so the serialised history is
+  // larger than the sum of its parts; measuring the whole array is exact.
+  let dropped = 0;
+  while (history.length && fixed + bytes(JSON.stringify(history)) > limit) {
+    history.shift();
+    dropped += 1;
+  }
+  if (dropped) {
+    // Say so in the live message. A model that silently loses its early steps
+    // re-does them or claims it never saw them; one line of context prevents
+    // both, and it is visible to whoever reads the reply. It goes first, since
+    // it describes the part of the conversation that is now missing.
+    history.unshift({
+      role: "assistant",
+      content: `[... ${dropped} older history entries were dropped by the proxy so the request fits the service limit ...]`,
+      pinned: false,
+    });
+  }
+  return { dropped };
 }
 
 export function optionsFrom(body) {
@@ -449,6 +508,18 @@ export async function runChat({ account, body, model, signal, emit, onActivity, 
   const opts = optionsFrom(body);
   const files = await collectFiles(body);
   const conversationId = conversationKey(body, account.id, keyId);
+
+  // The upstream refuses a body over 512 KiB with HTTP 413 "That request body is
+  // too large" — measured, not guessed. The history budget above already stays
+  // under it, but the tool contract and the system block are added afterwards
+  // and a harness with sixty tools writes a contract of its own size. If the
+  // assembled body is still too big, the oldest history entries are dropped
+  // rather than sending a request that is certain to be refused.
+  trimToBodyCeiling(history, { extra, system, message: userMessage, files });
+
+  // `message` was composed before the trim, so it still carries the untrimmed
+  // history-free text; it only needs recomposing if the trim added its notice.
+  // The notice lives in `history`, not in the message, so nothing to redo here.
 
   const form = buildChatForm({
     message,

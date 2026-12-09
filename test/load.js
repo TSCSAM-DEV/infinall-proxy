@@ -50,6 +50,9 @@ function makeUpstream() {
     // test meaningful: a held slot would block the next request forever.
     holdOpen: false,
     closedConnections: 0,
+    // Drop the next N chat starts at the socket level, before the body is read.
+    dropConnections: 0,
+    dropped: 0,
   };
 
   const server = http.createServer(async (req, res) => {
@@ -93,6 +96,17 @@ function makeUpstream() {
         state.refusals += 1;
         res.writeHead(429, { "content-type": "application/json" });
         return res.end(JSON.stringify({ message: "Http Exception", code: "HTTP_429" }));
+      }
+      // Drop the socket before reading the body. This is what a dead pooled
+      // connection or a dropped tunnel looks like from the client side, and it
+      // is the failure that produced "upstream unreachable: fetch failed" 26
+      // times in one day on the live service. Node's fetch does not retry a
+      // POST after this, so the proxy has to.
+      if (state.dropConnections > 0) {
+        state.dropConnections -= 1;
+        state.dropped += 1;
+        req.socket.destroy();
+        return;
       }
       state.runsStarted += 1;
       state.inFlight += 1;
@@ -247,6 +261,38 @@ async function main() {
     check("the proxy never pushed past its own concurrency limit",
       upstream.state.refusals === 0, `${upstream.state.refusals} refusals`);
     upstream.state.concurrentLimit = 0;
+
+    // ---- 2c. a dropped connection is retried, not returned --------------
+    // The dominant failure on the live service was not 429 but
+    // "upstream unreachable: fetch failed": 26 of them in one day, in bursts
+    // where several accounts failed in the same instant. That is one dead
+    // pooled socket shared by every account pointing at the same origin.
+    // Node's fetch will not retry a POST after it, so the proxy must, on a
+    // fresh connection.
+    upstream.state.dropConnections = 1;
+    upstream.state.dropped = 0;
+    upstream.state.runsStarted = 0;
+    r = await proxy.chat("dropped once");
+    const dropBody = await r.text();
+    check("a dropped connection is retried instead of returned",
+      r.status === 200, `${r.status} ${dropBody.slice(0, 160)}`);
+    check("the retry really reached the upstream again",
+      upstream.state.dropped === 1 && upstream.state.runsStarted >= 1,
+      `dropped ${upstream.state.dropped}, runs ${upstream.state.runsStarted}`);
+    upstream.state.dropConnections = 0;
+
+    // A failure that keeps failing must not be retried forever: the caller gets
+    // an error, and that error names the reason instead of "fetch failed".
+    upstream.state.dropConnections = 20;
+    upstream.state.dropped = 0;
+    r = await proxy.chat("always dropped");
+    const alwaysBody = await r.text();
+    check("a connection that never succeeds still answers with an error",
+      r.status !== 200, `${r.status} ${alwaysBody.slice(0, 120)}`);
+    check("the error names the connection, not just \"fetch failed\"",
+      /socket|closed|unreachable|ECONNRESET|UND_ERR/i.test(alwaysBody),
+      alwaysBody.slice(0, 200));
+    upstream.state.dropConnections = 0;
 
     // ---- 3. an upstream that never sends headers is reported, not hung --
     // A 2s idle budget must surface as a clear error quickly. Before the fix

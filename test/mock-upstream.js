@@ -95,6 +95,31 @@ const server = http.createServer(async (req, res) => {
     return json(res, 200, { success: true, data: { accessToken: rec.access, userId: "u-" + body.email } });
   }
 
+  // Google sign-in. The real service takes a Google ID token and answers with
+  // its own session plus the refresh cookie, exactly like the password route.
+  // The mock accepts a fixed credential so the whole path can be exercised
+  // without Google; the error codes are the ones the live service returns.
+  if (p === "/api/v1/auth/google" && req.method === "POST") {
+    state.googleCalls = state.googleCalls || [];
+    state.googleCalls.push({ idToken: String(body.idToken || "") });
+    if (!body.idToken || typeof body.idToken !== "string") {
+      return json(res, 400, {
+        message: ["Google ID token is required", "idToken must be a string"],
+        errorCode: "HTTP_400",
+      });
+    }
+    if (body.idToken === "google-rejected") {
+      return json(res, 401, { message: "Invalid Google credential", errorCode: "GOOGLE_TOKEN_INVALID" });
+    }
+    if (body.idToken === "google-mismatch") {
+      return json(res, 409, { message: "A different account is linked to this email", errorCode: "GOOGLE_ACCOUNT_MISMATCH" });
+    }
+    const email = body.idToken === "google-second" ? "second@example.com" : "google@example.com";
+    const rec = ensureAccount(email);
+    res.setHeader("Set-Cookie", `${rec.cookie}; Path=/; HttpOnly; SameSite=Lax`);
+    return json(res, 200, { success: true, data: { accessToken: rec.access, userId: "u-" + email } });
+  }
+
   if (p === "/api/v1/auth/refresh" && req.method === "POST") {
     if (state.revokeRefresh) {
       return json(res, 401, { message: "Refresh token has been revoked", errorCode: "REFRESH_TOKEN_REVOKED" });

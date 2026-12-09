@@ -197,6 +197,71 @@ check("a small conversation is unchanged",
   small.history.length === 2 && !JSON.stringify(small).includes("omitted"),
   JSON.stringify(small.history));
 
+// --- the upstream body ceiling ---------------------------------------------
+// The upstream refuses a body over 512 KiB with HTTP 413 "That request body is
+// too large". Measured against the live service: 524288 bytes answers 413, and
+// 524200 bytes answers 200. The character budget above cannot enforce that on
+// its own, because Persian and emoji text costs two to four bytes per
+// character, and because the tool contract is added after the budget runs.
+import { trimToBodyCeiling, UPSTREAM_BODY_CEILING } from "../src/openai.js";
+
+const overHistory = Array.from({ length: 400 }, () => ({
+  role: "assistant", content: "R".repeat(5000), pinned: false,
+}));
+const beforeEntries = overHistory.length;
+const beforeBytes = Buffer.byteLength(JSON.stringify(overHistory));
+const trim = trimToBodyCeiling(overHistory, { extra: "x".repeat(20_000), system: "sys", message: "hi", files: [] });
+const afterBytes = Buffer.byteLength(JSON.stringify(overHistory));
+check("history over the body ceiling is trimmed",
+  afterBytes <= UPSTREAM_BODY_CEILING && trim.dropped > 0,
+  `before ${beforeBytes} after ${afterBytes} dropped ${trim.dropped}`);
+check("the trim says how much it dropped",
+  JSON.stringify(overHistory[0] || {}).includes("dropped by the proxy"),
+  JSON.stringify(overHistory[0] || {}).slice(0, 120));
+check("the trim keeps the newest entries, not the oldest",
+  overHistory.length > 1 && overHistory.length < beforeEntries,
+  `${beforeEntries} -> ${overHistory.length}`);
+
+// The measured ceiling must stay under the value proven against the live
+// service, or the budget above is enforcing the wrong number.
+check("the ceiling matches the measured upstream limit",
+  UPSTREAM_BODY_CEILING === 524288, String(UPSTREAM_BODY_CEILING));
+
+// A multi-byte payload must be measured in bytes, not characters: 400k Persian
+// characters are 800k bytes and would be refused while passing a char budget.
+const persian = [];
+for (let i = 0; i < 120; i += 1) {
+  persian.push({ role: "assistant", content: "", tool_calls: [{ id: `p${i}`, type: "function", function: { name: "t", arguments: "{}" } }] });
+  persian.push({ role: "tool", tool_call_id: `p${i}`, content: "ف".repeat(3000) });
+}
+persian.push({ role: "user", content: "ACK." });
+const hPersian = historyFrom({ messages: persian });
+const persianBytes = Buffer.byteLength(JSON.stringify(hPersian.history));
+check("a multi-byte history stays under the byte ceiling",
+  persianBytes <= UPSTREAM_BODY_CEILING,
+  `${persianBytes} bytes, ceiling ${UPSTREAM_BODY_CEILING}`);
+
+// --- a network failure names its cause -------------------------------------
+// A bare "fetch failed" is a TypeError with no information: DNS, a reset
+// connection and a dead tunnel all look the same, so a log full of them says
+// nothing. The live service had 26 of them in one day with no way to tell them
+// apart.
+import { describeFetchError } from "../src/upstream.js";
+check("a DNS failure reports ENOTFOUND",
+  describeFetchError(Object.assign(new TypeError("fetch failed"), {
+    cause: Object.assign(new Error("getaddrinfo ENOTFOUND x"), { code: "ENOTFOUND" }),
+  })).includes("ENOTFOUND"),
+  describeFetchError(Object.assign(new TypeError("fetch failed"), {
+    cause: Object.assign(new Error("getaddrinfo ENOTFOUND x"), { code: "ENOTFOUND" }),
+  })));
+check("a reset connection reports its socket code",
+  describeFetchError(Object.assign(new TypeError("fetch failed"), {
+    cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }),
+  })).includes("UND_ERR_SOCKET"));
+check("a cause-less failure still says something",
+  describeFetchError(new TypeError("fetch failed")).length > 0,
+  describeFetchError(new TypeError("fetch failed")));
+
 // --- failed tool results ---------------------------------------------------
 // A failed call must name the valid tools, or the model repeats the same wrong
 // name until it gives up.

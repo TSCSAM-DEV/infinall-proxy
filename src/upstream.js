@@ -71,10 +71,27 @@ function jwtExp(token) {
 // low-level request
 // ---------------------------------------------------------------------------
 
+// describeFetchError turns the opaque "fetch failed" into the reason behind it.
+//
+// A bare "fetch failed" is a TypeError with no information: DNS failure, a reset
+// connection, a TLS refusal and a dead tunnel all look identical, so a log full
+// of them says nothing about what to fix. The real reason lives in err.cause,
+// and the live service showed dozens of these with no way to tell them apart.
+export function describeFetchError(err) {
+  const cause = err?.cause;
+  const code = cause?.code || cause?.errno || "";
+  const detail = cause?.message || err?.message || "";
+  const parts = [];
+  if (code) parts.push(String(code));
+  if (detail && detail !== err?.message) parts.push(detail);
+  return parts.join(" ") || "no further detail";
+}
+
 async function call(path, opts = {}) {
   const {
     method = "GET", token, cookies, body, form, headers = {}, query,
     timeout = 30_000, signal, base = config.apiBase, redirect = "follow",
+    freshConnection = false,
   } = opts;
 
   const url = new URL(base.replace(/\/$/, "") + path);
@@ -91,22 +108,67 @@ async function call(path, opts = {}) {
   if (signal) signals.push(signal);
   const timeoutSignal = AbortSignal.timeout(timeout);
   signals.push(timeoutSignal);
+  const combined = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
 
+  const payload = form ? form : body !== undefined ? JSON.stringify(body) : undefined;
+
+  // A pooled connection can be dead without anyone noticing: a tunnel or NAT
+  // drops the idle socket, and the next write goes into a connection that will
+  // never answer. Node's fetch silently retries this for GET, because GET is
+  // safe to repeat, but a POST is not — so the chat start, which is the one
+  // request that matters, failed outright with a bare "fetch failed".
+  //
+  // That is exactly the live signature: several accounts failing in the same
+  // instant, because they share one pool to one origin and one dropped socket
+  // kills all of them together. Retrying once on a brand-new connection turns
+  // that blip into a slower request instead of a failed task. The retry is only
+  // for a connection-level failure, never for a timeout: a timeout already spent
+  // its budget, and repeating it would only multiply the wait.
+  const MAX_CONNECT_ATTEMPTS = 3;
   let res;
-  try {
-    res = await fetch(url, {
-      method,
-      headers: h,
-      body: form ? form : body !== undefined ? JSON.stringify(body) : undefined,
-      redirect,
-      signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0],
-    });
-  } catch (err) {
+  let lastErr;
+  for (let attempt = 1; attempt <= MAX_CONNECT_ATTEMPTS; attempt += 1) {
+    const h2 = attempt === 1 && !freshConnection
+      ? h
+      // `connection: close` keeps the retry off the pool, so it cannot land on
+      // the same dead socket it is trying to escape.
+      : { ...h, Connection: "close" };
+    try {
+      res = await fetch(url, {
+        method,
+        headers: h2,
+        body: payload,
+        redirect,
+        signal: combined,
+      });
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+      // The caller went away: no retry, no further request.
+      if (signal?.aborted) break;
+      if (err?.name === "TimeoutError" || err?.name === "AbortError") break;
+      if (attempt < MAX_CONNECT_ATTEMPTS) {
+        await new Promise((r) => setTimeout(r, 250 * attempt));
+      }
+    }
+  }
+
+  if (lastErr) {
+    const err = lastErr;
+    // The caller left while we were connecting. Reporting a network fault here
+    // would blame the account for a client that simply closed the tab, and the
+    // retry loop in server.js would then penalise it.
+    if (signal?.aborted) {
+      throw new UpstreamError("the caller went away", {
+        status: 499, code: "client_gone", kind: "client", retryable: false,
+      });
+    }
     if (err?.name === "TimeoutError" || err?.name === "AbortError") {
       throw new UpstreamError("upstream timed out", { status: 0, retryable: true, kind: "network" });
     }
-    throw new UpstreamError(`upstream unreachable: ${err.message}`, {
-      status: 0, retryable: true, kind: "network",
+    throw new UpstreamError(`upstream unreachable: ${err.message} (${describeFetchError(err)})`, {
+      status: 0, retryable: true, kind: "network", code: err?.cause?.code || "",
     });
   }
 
@@ -130,6 +192,9 @@ function errorFrom(res, fallback) {
   if (res.status === 401 || res.status === 403) kind = "auth";
   else if (res.status === 429) kind = "rate";
   else if (res.status >= 500) kind = "upstream";
+  // 413 is not "the service is broken" and not "try again": the request itself
+  // is too large, so repeating it unchanged can only fail the same way.
+  else if (res.status === 413) kind = "input";
   else if (res.status === 400 || res.status === 422) kind = "input";
   return new UpstreamError(String(message), {
     status: res.status,
@@ -166,6 +231,38 @@ export async function verifyOtp(sessionId, code, referralCode) {
 export async function loginPassword(email, password) {
   const res = await call("/auth/login", { method: "POST", body: { email, password } });
   if (res.status !== 200) throw errorFrom(res, "sign-in failed");
+  return { ...(res.json?.data ?? {}), setCookies: res.setCookies };
+}
+
+// loginGoogle exchanges a Google ID token for an Infinall session.
+//
+// This is the same call the upstream web app makes: Google Identity Services
+// mints an ID token in the browser, and the app posts it here. The proxy cannot
+// mint that token itself — it is issued by Google for the upstream's OAuth
+// client and the user's own Google session — so the panel renders Google's
+// button and forwards the credential.
+export async function loginGoogle(idToken) {
+  const token = String(idToken || "").trim();
+  if (!token) throw new UpstreamError("a Google credential is required", { status: 400, kind: "input" });
+  const res = await call("/auth/google", { method: "POST", body: { idToken: token }, timeout: 45_000 });
+  if (res.status !== 200) {
+    const code = res.json?.errorCode || "";
+    // These two are the only Google-specific failures worth naming: one means
+    // the credential was rejected, the other that this Google address is linked
+    // to a different Infinall account. Everything else falls back to the
+    // upstream's own message.
+    if (code === "GOOGLE_TOKEN_INVALID") {
+      throw new UpstreamError("Google rejected the sign-in; try again", {
+        status: 401, code, kind: "auth",
+      });
+    }
+    if (code === "GOOGLE_ACCOUNT_MISMATCH") {
+      throw new UpstreamError("a different account is linked to this email", {
+        status: 409, code, kind: "auth",
+      });
+    }
+    throw errorFrom(res, "Google sign-in failed");
+  }
   return { ...(res.json?.data ?? {}), setCookies: res.setCookies };
 }
 

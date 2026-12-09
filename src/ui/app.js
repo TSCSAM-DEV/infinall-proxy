@@ -400,8 +400,188 @@ function bindAddMode() {
     state.addMode = b.dataset.mode;
     $$(".seg-btn", $("#addMode")).forEach((x) => x.classList.toggle("active", x === b));
     $("#formOtp").hidden = state.addMode !== "otp";
+    $("#formGoogle").hidden = state.addMode !== "google";
     $("#formPassword").hidden = state.addMode !== "password";
     $("#formImport").hidden = state.addMode !== "import";
+    // Google's direct button is only attempted when this panel is served from a
+    // domain the upstream's OAuth client is registered for. On localhost Google
+    // answers origin_mismatch and the popup closes itself, so the tab offers the
+    // sign-in-in-a-tab route instead of a button that cannot work.
+    if (state.addMode === "google") maybeRenderGoogleButton();
+  });
+}
+
+// Google sign-in.
+//
+// The upstream app signs in with Google Identity Services: Google mints an ID
+// token in the browser and the app posts it to /auth/google. Reproducing that
+// from the proxy needs Google to accept the proxy's own origin for the
+// upstream's OAuth client, and it does not: the client only allows
+// app.infinall.ai. Measured — the button renders, the popup opens, and Google
+// then closes it with authError=origin_mismatch.
+//
+// So the default route is: sign in on Infinall's own domain in a new tab, then
+// hand the resulting session back here. The direct button is still offered when
+// the panel is served from an allowed origin (a self-hosted copy on the same
+// domain, or a future client that accepts more origins), because then it is the
+// shorter path and it needs no copy-paste.
+const GOOGLE_CLIENT_ID = "1023854261182-emo0qblv76v118o2e7bthmj0e96cvs25.apps.googleusercontent.com";
+const GSI_SRC = "https://accounts.google.com/gsi/client";
+
+// Google only accepts a real origin for its OAuth client. Loopback addresses
+// are exactly what it rejects, so there is no point offering the button there.
+function googleOriginAllowed() {
+  const h = location.hostname;
+  if (h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]") return false;
+  if (/^192\.168\.|^10\.|^172\.(1[6-9]|2\d|3[01])\./.test(h)) return false;
+  return true;
+}
+
+function loadGsi() {
+  if (window.google?.accounts?.id) return Promise.resolve(true);
+  const existing = document.getElementById("google-gsi-script");
+  if (existing) {
+    return new Promise((resolve) => {
+      const t = setInterval(() => {
+        if (window.google?.accounts?.id) { clearInterval(t); resolve(true); }
+      }, 100);
+      setTimeout(() => { clearInterval(t); resolve(Boolean(window.google?.accounts?.id)); }, 10_000);
+    });
+  }
+  return new Promise((resolve) => {
+    const s = document.createElement("script");
+    s.id = "google-gsi-script";
+    s.src = GSI_SRC;
+    s.async = true;
+    s.defer = true;
+    s.onload = () => resolve(Boolean(window.google?.accounts?.id));
+    s.onerror = () => resolve(false);
+    document.head.appendChild(s);
+    setTimeout(() => resolve(Boolean(window.google?.accounts?.id)), 10_000);
+  });
+}
+
+async function onGoogleCredential(response) {
+  const hint = $("#googlePasteHint");
+  const credential = response?.credential;
+  if (!credential) {
+    hint.className = "hint err";
+    hint.textContent = "Google did not return a credential. Try again.";
+    return;
+  }
+  hint.className = "hint";
+  hint.textContent = "Signing in…";
+  try {
+    const res = await api("accounts/google", {
+      method: "POST",
+      body: {
+        idToken: credential,
+        label: $("#formGoogle").label.value.trim(),
+      },
+    });
+    if (res.warning) toast(res.warning, "warn");
+    else toast("Account added", "ok");
+    hint.textContent = "";
+    await load();
+  } catch (err) {
+    hint.className = "hint err";
+    hint.textContent = err.message;
+  }
+}
+
+let googleRendered = false;
+async function maybeRenderGoogleButton() {
+  const direct = $("#googleDirect");
+  if (!direct) return;
+  if (!googleOriginAllowed()) {
+    direct.hidden = true;
+    return;
+  }
+  direct.hidden = false;
+  if (googleRendered) return;
+  const host = $("#googleButton");
+  const hint = $("#googleHint");
+  hint.className = "hint";
+  hint.textContent = "Loading Google sign-in…";
+  const ok = await loadGsi();
+  if (!ok) {
+    hint.className = "hint err";
+    // The script is loaded from Google's servers, so a blocked network is the
+    // usual reason. Saying so beats an empty box.
+    hint.textContent = "Could not load Google sign-in. Check the connection and try again, or use another method.";
+    return;
+  }
+  try {
+    window.google.accounts.id.initialize({
+      client_id: GOOGLE_CLIENT_ID,
+      ux_mode: "popup",
+      callback: onGoogleCredential,
+      cancel_on_tap_outside: true,
+      auto_select: false,
+    });
+    window.google.accounts.id.renderButton(host, {
+      type: "standard",
+      theme: "outline",
+      size: "large",
+      shape: "rectangular",
+      text: "continue_with",
+      logo_alignment: "left",
+      width: 280,
+    });
+    googleRendered = true;
+    hint.textContent = "";
+  } catch (err) {
+    hint.className = "hint err";
+    hint.textContent = `Google sign-in failed to start: ${err.message}`;
+  }
+}
+
+// bindGoogleForm wires the two halves of the Google route: the link that opens
+// Infinall's own sign-in page, and the box that accepts the session it produced.
+//
+// The session can arrive in either shape the upstream uses: a bare access token,
+// or a cookie string containing infinall_session. Both are handed to the same
+// import route the "Manual token" tab uses, so there is one code path and one
+// place where a bad value is reported.
+function bindGoogleForm() {
+  const form = $("#formGoogle");
+  const open = $("#btnGoogleOpen");
+  open?.addEventListener("click", () => {
+    window.open("https://app.infinall.ai/", "_blank", "noopener,noreferrer");
+    const hint = $("#googleHint");
+    hint.className = "hint";
+    hint.textContent = "Sign in there, then paste the session below.";
+  });
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const hint = $("#googlePasteHint");
+    const raw = String(form.session.value || "").trim();
+    if (!raw) {
+      hint.className = "hint err";
+      hint.textContent = "Paste the token or cookie first.";
+      return;
+    }
+    // A cookie string carries the refresh token; a bare token is the access
+    // token. Deciding here keeps the server route identical to Manual token.
+    const looksLikeCookie = /infinall_session=|refresh_token=|[a-z_]+=[^;\s]+;/.test(raw);
+    const payload = looksLikeCookie
+      ? { cookies: raw, label: form.label.value.trim() }
+      : { accessToken: raw, label: form.label.value.trim() };
+
+    hint.className = "hint";
+    hint.textContent = "Checking…";
+    try {
+      const res = await api("accounts/import", { method: "POST", body: payload });
+      if (res.warning) toast(res.warning, "warn");
+      else toast("Account added", "ok");
+      form.reset();
+      hint.textContent = "";
+      await load();
+    } catch (err) {
+      hint.className = "hint err";
+      hint.textContent = err.message;
+    }
   });
 }
 
@@ -708,6 +888,7 @@ async function boot() {
 bindNav();
 bindAddMode();
 bindOtp();
+bindGoogleForm();
 bindPasswordForm();
 bindImportForm();
 bindAccountActions();
