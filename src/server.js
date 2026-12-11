@@ -743,11 +743,24 @@ async function adminRoute(req, res, url) {
 
     if (parts[1] === "login" && method === "POST") {
       const body = await readBody(req);
+      const email = String(body.email || "").trim();
       try {
-        const data = await up.loginPassword(String(body.email || "").trim(), String(body.password || ""));
+        // Ask the service which methods this address actually has. An account
+        // created through Google has no password at all, so a password sign-in
+        // is refused upstream with a generic message; naming the reason here is
+        // the difference between "it does not work" and "use the Google tab".
+        const methods = await up.authMethods(email).catch(() => null);
+        const list = Array.isArray(methods?.methods) ? methods.methods : [];
+        if (list.length && !list.includes("password")) {
+          const hint = list.includes("google")
+            ? "this account signs in with Google; use the Google tab"
+            : `this account signs in with ${list.join(" or ")}`;
+          return bad(res, 400, hint, "method_not_available");
+        }
+        const data = await up.loginPassword(email, String(body.password || ""));
         const rec = store.newAccountRecord({
-          email: body.email || "",
-          label: body.label || body.email || "",
+          email,
+          label: body.label || email,
           tokens: {
             access: data.accessToken || "",
             accessExp: up.jwtExp(data.accessToken) || Date.now() + 50 * 60_000,

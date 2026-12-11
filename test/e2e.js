@@ -133,6 +133,18 @@ async function main() {
     r = await api("accounts/login", { method: "POST", body: { email: "second@example.com", password: "pw2" } });
     check("password sign-in adds a second account", r.status === 200 && r.data?.account?.email === "second@example.com");
 
+    // ---- a Google-only address is told so, not refused generically -------
+    // An account created through Google has no password. The upstream answers
+    // "invalid credentials", which reads like a wrong password; the proxy asks
+    // which methods the address has and names the right tab instead.
+    r = await api("accounts/login", { method: "POST", body: { email: "googleonly@example.com", password: "anything" } });
+    check("a Google-only address is reported as such",
+      r.status === 400 && /google/i.test(JSON.stringify(r.data)),
+      `${r.status} ${JSON.stringify(r.data).slice(0, 160)}`);
+    check("the Google-only refusal carries its own code",
+      r.data?.error?.code === "method_not_available",
+      JSON.stringify(r.data?.error).slice(0, 120));
+
     // ---- wrong upstream password is not mistaken for a dead panel session --
     r = await api("accounts/login", { method: "POST", body: { email: "second@example.com", password: "wrong" } });
     check("an upstream 401 carries its own error code", r.status === 401 && r.data?.error?.code !== "not_signed_in",

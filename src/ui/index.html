@@ -118,16 +118,15 @@
           <h2>Add an account</h2>
           <div class="seg" id="addMode">
             <button class="seg-btn active" data-mode="otp">One-time code</button>
+            <button class="seg-btn" data-mode="password">Email and password</button>
             <button class="seg-btn" data-mode="google">Google</button>
-            <button class="seg-btn" data-mode="password">Password</button>
           </div>
         </div>
 
         <form class="form" id="formGoogle" hidden>
           <p class="hint" id="googleIntro">
-            Sign in with the Google account you use on Infinall. Google only completes
-            this sign-in on Infinall's own page, so the button opens it; the session it
-            creates is then handed back here.
+            Google completes this sign-in only on Infinall's own page, so the button
+            opens it. The session that page creates is then handed back here.
           </p>
           <div class="actions">
             <button type="button" class="btn primary" id="btnGoogleSignIn">Sign in with Google</button>
@@ -139,7 +138,7 @@
             </label>
             <div class="actions">
               <button type="submit" class="btn primary">Add account</button>
-              <span class="hint">The token or cookie both work; the proxy tells them apart.</span>
+              <span class="hint">A token or a cookie both work; the proxy tells them apart.</span>
             </div>
             <details class="hint">
               <summary>Where to find it</summary>
@@ -176,6 +175,11 @@
         </form>
 
         <form class="form" id="formPassword" hidden>
+          <p class="hint">
+            The same email and password you use on Infinall. The proxy signs in with
+            them directly, so the account works without opening the site and without
+            copying a token.
+          </p>
           <div class="row">
             <label>Email
               <input type="email" name="email" placeholder="you@example.com" required autocomplete="username">
@@ -188,6 +192,13 @@
             <button type="submit" class="btn primary">Sign in and add</button>
             <span class="hint" id="pwHint"></span>
           </div>
+          <details class="hint">
+            <summary>Signed up with Google and never set a password?</summary>
+            <p>
+              Use the Google tab: Google only completes that sign-in on Infinall's own
+              page, so the session is carried back from there.
+            </p>
+          </details>
         </form>
 
       </div>

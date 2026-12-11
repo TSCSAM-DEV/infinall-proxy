@@ -58,7 +58,7 @@ export const config = {
   // Concurrency per account, so a single account is not hammered.
   perAccountConcurrency: Number.parseInt(env.PER_ACCOUNT_CONCURRENCY, 10) || 4,
 
-  version: "2.0.10",
+  version: "2.0.11",
 };
 
 export function originPairs() {

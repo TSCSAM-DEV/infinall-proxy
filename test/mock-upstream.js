@@ -63,8 +63,14 @@ const server = http.createServer(async (req, res) => {
   try { body = raw ? JSON.parse(raw) : {}; } catch {}
 
   // ---- auth ---------------------------------------------------------------
+  // The real service reports which methods an address has. An account created
+  // through Google has no password, and that is the case the proxy now names
+  // instead of letting the upstream answer with a generic refusal.
   if (p === "/api/v1/auth/methods" && req.method === "POST") {
-    return json(res, 200, { success: true, data: { exists: true, methods: ["otp", "password"] } });
+    const email = String(body.email || "");
+    const googleOnly = /^googleonly@/.test(email);
+    const methods = googleOnly ? ["otp", "google"] : ["otp", "password"];
+    return json(res, 200, { success: true, data: { exists: true, methods } });
   }
 
   if (p === "/api/v1/auth/identify" && req.method === "POST") {

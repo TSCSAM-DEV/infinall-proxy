@@ -60,9 +60,15 @@ try {
   check("no code still binds the removed form",
     !/formImport|bindImportForm/.test(app));
 
-  // ---- 2. the Google tab is one button --------------------------------
+  // ---- 2. the account tabs are the three that work ----------------------
   check("the Google tab exists",
     /data-mode="google"/.test(html));
+  check("email and password is offered as its own tab",
+    /data-mode="password"[^>]*>Email and password</.test(html),
+    (html.match(/data-mode="[a-z]+"[^>]*>[^<]*/g) || []).join(" | "));
+  check("there are exactly three ways to add an account",
+    (html.match(/data-mode="/g) || []).length === 3,
+    String((html.match(/data-mode="/g) || []).length));
   check("it has a single sign-in button",
     /id="btnGoogleSignIn"/.test(html), (html.match(/id="btnGoogle[A-Za-z]*"/g) || []).join(" "));
   check("it no longer asks for a token before the click",
