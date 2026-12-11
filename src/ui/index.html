@@ -120,43 +120,36 @@
             <button class="seg-btn active" data-mode="otp">One-time code</button>
             <button class="seg-btn" data-mode="google">Google</button>
             <button class="seg-btn" data-mode="password">Password</button>
-            <button class="seg-btn" data-mode="import">Manual token</button>
           </div>
         </div>
 
         <form class="form" id="formGoogle" hidden>
           <p class="hint" id="googleIntro">
-            Google only completes a sign-in from a page on Infinall's own domain, so the
-            button below opens Infinall in a new tab. Sign in with Google there, then
-            paste the session it gives you back into this box.
+            Sign in with the Google account you use on Infinall. Google only completes
+            this sign-in on Infinall's own page, so the button opens it; the session it
+            creates is then handed back here.
           </p>
-          <div class="row">
-            <button type="button" class="btn" id="btnGoogleOpen">Open Infinall sign-in</button>
+          <div class="actions">
+            <button type="button" class="btn primary" id="btnGoogleSignIn">Sign in with Google</button>
             <span class="hint" id="googleHint"></span>
           </div>
-          <div id="googleDirect" hidden>
-            <div id="googleButton"></div>
-          </div>
-          <label>Access token or cookie
-            <textarea name="session" rows="3" placeholder="eyJhbGciOi... or infinall_session=..."></textarea>
-          </label>
-          <div class="row">
-            <label>Optional label
-              <input type="text" name="label" placeholder="Main account">
+          <div id="googleSession" hidden>
+            <label>Session from the sign-in page
+              <textarea name="session" rows="3" placeholder="Paste what the page gives you"></textarea>
             </label>
+            <div class="actions">
+              <button type="submit" class="btn primary">Add account</button>
+              <span class="hint">The token or cookie both work; the proxy tells them apart.</span>
+            </div>
+            <details class="hint">
+              <summary>Where to find it</summary>
+              <p>
+                In the Infinall tab, open the browser's developer tools, choose
+                Application, then Local storage, and copy the access token value. A
+                cookie string that starts with <code>infinall_session=</code> works too.
+              </p>
+            </details>
           </div>
-          <div class="actions">
-            <button type="submit" class="btn primary">Add account</button>
-            <span class="hint" id="googlePasteHint"></span>
-          </div>
-          <details class="hint">
-            <summary>Where to find the token</summary>
-            <p>
-              In the Infinall tab, open the developer tools, go to Application, then
-              Local storage, and copy the value stored for the access token. A cookie
-              string starting with <code>infinall_session=</code> works too.
-            </p>
-          </details>
         </form>
 
         <form class="form" id="formOtp">
@@ -197,26 +190,6 @@
           </div>
         </form>
 
-        <form class="form" id="formImport" hidden>
-          <div class="row">
-            <label>Email
-              <input type="email" name="email" placeholder="you@example.com">
-            </label>
-            <label>Label
-              <input type="text" name="label" placeholder="Second account">
-            </label>
-          </div>
-          <label>Access token
-            <textarea name="accessToken" rows="3" placeholder="eyJhbGciOi..."></textarea>
-          </label>
-          <label>Cookie (optional, enables auto refresh)
-            <textarea name="cookies" rows="2" placeholder="refresh_token=..."></textarea>
-          </label>
-          <div class="actions">
-            <button type="submit" class="btn primary">Add</button>
-            <span class="hint" id="importHint"></span>
-          </div>
-        </form>
       </div>
 
       <div class="card">
