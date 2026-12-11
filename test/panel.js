@@ -60,22 +60,23 @@ try {
   check("no code still binds the removed form",
     !/formImport|bindImportForm/.test(app));
 
-  // ---- 2. the account tabs are the three that work ----------------------
-  check("the Google tab exists",
-    /data-mode="google"/.test(html));
+  // ---- 2. the account tabs are the two that work ------------------------
+  // Google sign-in was removed: Google refuses this origin, so the tab could
+  // only ever open their site and ask for a pasted token, which is the thing
+  // it was supposed to replace.
+  check("the Google tab is gone",
+    !/data-mode="google"/.test(html),
+    (html.match(/data-mode="[a-z]+"/g) || []).join(" "));
+  check("no Google form is left in the markup",
+    !/id="formGoogle"|id="googleSession"|id="btnGoogleSignIn"/.test(html));
+  check("no code still drives a Google button",
+    !/bindGoogleForm|googleSession|btnGoogleSignIn/.test(app));
   check("email and password is offered as its own tab",
     /data-mode="password"[^>]*>Email and password</.test(html),
     (html.match(/data-mode="[a-z]+"[^>]*>[^<]*/g) || []).join(" | "));
-  check("there are exactly three ways to add an account",
-    (html.match(/data-mode="/g) || []).length === 3,
+  check("there are exactly two ways to add an account",
+    (html.match(/data-mode="/g) || []).length === 2,
     String((html.match(/data-mode="/g) || []).length));
-  check("it has a single sign-in button",
-    /id="btnGoogleSignIn"/.test(html), (html.match(/id="btnGoogle[A-Za-z]*"/g) || []).join(" "));
-  check("it no longer asks for a token before the click",
-    !/name="session"[\s\S]{0,400}?required/.test(html) || /id="googleSession" hidden/.test(html),
-    "the session field must start hidden");
-  check("the old cookie-paste copy is gone",
-    !/Access token or cookie/.test(html) && !/paste the session below/i.test(html));
 
   // ---- 3. the refresh path reloads the open view ----------------------
   // This is the reported defect: Refresh redrew /state only, so the log table
@@ -96,8 +97,8 @@ try {
   check("the panel loads", panel.ok && panelHtml.includes("Infinall Proxy"));
   check("the panel does not offer a removed tab",
     !panelHtml.includes('data-mode="import"'));
-  check("the panel offers the Google tab",
-    panelHtml.includes('data-mode="google"'));
+  check("the panel does not offer a Google tab",
+    !panelHtml.includes('data-mode="google"'));
 
   const health = await (await fetch(`${base}/health`)).json();
   check("the service is healthy", health.ok === true, JSON.stringify(health));

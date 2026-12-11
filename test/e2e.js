@@ -509,16 +509,14 @@ async function main() {
     r = await api("password", { method: "POST", body: { current: "secret123", next: "newsecret" } });
     check("the old password route is gone", r.status === 404);
 
-    // ---- Google sign-in --------------------------------------------------
-    // Google only completes a sign-in from Infinall's own domain, so the panel
-    // opens Infinall in a tab and takes the session back. That paste route is
-    // the one most users will take, so it is covered here as well as the
-    // server-side credential exchange.
+    // ---- importing a session ---------------------------------------------
+    // Google sign-in is gone from the panel: Google refuses this origin, so the
+    // only honest options are the ones the service itself offers. The import
+    // route stays, because it is what an operator uses to move an existing
+    // session between machines, and it is the same route the API accepts.
     const keepIds = new Set((await api("state")).data.accounts.map((a) => a.id));
-    const beforeGoogle = keepIds.size;
 
-    // The paste route: a bare access token, exactly what the "Access token or
-    // cookie" box forwards as accessToken.
+    // A bare access token, exactly what the import route takes as accessToken.
     mockState().accounts.set("pasted@example.com", {
       password: "pw",
       access: `tok.${Buffer.from(JSON.stringify({ email: "pasted@example.com", exp: Math.floor(Date.now() / 1000) + 300 })).toString("base64url")}.sig`,
@@ -558,50 +556,6 @@ async function main() {
     // An empty paste must be refused rather than creating a dead account.
     r = await api("accounts/import", { method: "POST", body: {} });
     check("an empty paste is refused", r.status === 400, `${r.status} ${JSON.stringify(r.data).slice(0, 120)}`);
-
-    r = await api("accounts/google", { method: "POST", body: { idToken: "google-ok", label: "Google" } });
-    check("a Google credential adds an account",
-      r.status === 200 && r.data?.account?.id, JSON.stringify(r.data).slice(0, 200));
-    const googleAcc = r.data?.account;
-    check("the Google account carries a usable session",
-      Boolean(googleAcc?.email), JSON.stringify(googleAcc).slice(0, 200));
-    check("the Google account is not a duplicate",
-      (await api("state")).data.accounts.length === beforeGoogle + 1,
-      String((await api("state")).data.accounts.length));
-
-    // The credential really reached the upstream, unchanged: the exchange is
-    // not faked locally.
-    const googleCalls = mockState().googleCalls || [];
-    check("the credential was sent to the upstream",
-      googleCalls.some((c) => c.idToken === "google-ok"), JSON.stringify(googleCalls).slice(0, 160));
-
-    // Rejected credentials and linked-account conflicts get their own message,
-    // not a generic failure the user cannot act on.
-    r = await api("accounts/google", { method: "POST", body: { idToken: "google-rejected" } });
-    check("a rejected Google credential is reported as such",
-      r.status === 401 && /rejected/i.test(JSON.stringify(r.data)),
-      `${r.status} ${JSON.stringify(r.data).slice(0, 160)}`);
-    r = await api("accounts/google", { method: "POST", body: { idToken: "google-mismatch" } });
-    check("a linked-account conflict is reported as such",
-      r.status === 409 && /linked/i.test(JSON.stringify(r.data)),
-      `${r.status} ${JSON.stringify(r.data).slice(0, 160)}`);
-    r = await api("accounts/google", { method: "POST", body: {} });
-    check("a missing credential is refused before reaching the upstream",
-      r.status === 400 || r.status === 502, `${r.status} ${JSON.stringify(r.data).slice(0, 120)}`);
-
-    // A second Google identity is a second account, not an overwrite.
-    r = await api("accounts/google", { method: "POST", body: { idToken: "google-second" } });
-    check("a different Google identity adds a different account",
-      r.status === 200 && r.data?.account?.id !== googleAcc?.id,
-      JSON.stringify(r.data).slice(0, 160));
-
-    // Signing in again with the same identity must not create a duplicate: the
-    // store keys accounts by email.
-    const beforeRepeat = (await api("state")).data.accounts.length;
-    r = await api("accounts/google", { method: "POST", body: { idToken: "google-ok" } });
-    check("signing in again with the same identity does not duplicate it",
-      r.status === 200 && (await api("state")).data.accounts.length === beforeRepeat,
-      `${beforeRepeat} -> ${(await api("state")).data.accounts.length}`);
 
     // Clean up the accounts this block added, so later checks see the same pool
     // they expected. Only the accounts that existed before the block are kept.

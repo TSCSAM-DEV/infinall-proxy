@@ -234,38 +234,6 @@ export async function loginPassword(email, password) {
   return { ...(res.json?.data ?? {}), setCookies: res.setCookies };
 }
 
-// loginGoogle exchanges a Google ID token for an Infinall session.
-//
-// This is the same call the upstream web app makes: Google Identity Services
-// mints an ID token in the browser, and the app posts it here. The proxy cannot
-// mint that token itself — it is issued by Google for the upstream's OAuth
-// client and the user's own Google session — so the panel renders Google's
-// button and forwards the credential.
-export async function loginGoogle(idToken) {
-  const token = String(idToken || "").trim();
-  if (!token) throw new UpstreamError("a Google credential is required", { status: 400, kind: "input" });
-  const res = await call("/auth/google", { method: "POST", body: { idToken: token }, timeout: 45_000 });
-  if (res.status !== 200) {
-    const code = res.json?.errorCode || "";
-    // These two are the only Google-specific failures worth naming: one means
-    // the credential was rejected, the other that this Google address is linked
-    // to a different Infinall account. Everything else falls back to the
-    // upstream's own message.
-    if (code === "GOOGLE_TOKEN_INVALID") {
-      throw new UpstreamError("Google rejected the sign-in; try again", {
-        status: 401, code, kind: "auth",
-      });
-    }
-    if (code === "GOOGLE_ACCOUNT_MISMATCH") {
-      throw new UpstreamError("a different account is linked to this email", {
-        status: 409, code, kind: "auth",
-      });
-    }
-    throw errorFrom(res, "Google sign-in failed");
-  }
-  return { ...(res.json?.data ?? {}), setCookies: res.setCookies };
-}
-
 // refresh rotates both the access token and (possibly) the refresh cookie.
 export async function refresh(account) {
   const res = await call("/auth/refresh", {

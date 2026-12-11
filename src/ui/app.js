@@ -413,84 +413,8 @@ function bindAddMode() {
     state.addMode = b.dataset.mode;
     $$(".seg-btn", $("#addMode")).forEach((x) => x.classList.toggle("active", x === b));
     $("#formOtp").hidden = state.addMode !== "otp";
-    $("#formGoogle").hidden = state.addMode !== "google";
     $("#formPassword").hidden = state.addMode !== "password";
-    // The session field is revealed by the Google button, not by the tab, so a
-    // person who never clicks it is never asked for a token.
-    if (state.addMode !== "google") hideGoogleSessionField();
   });
-}
-
-// bindGoogleForm drives the single Google button.
-//
-// What is possible, measured rather than assumed:
-//
-//   * Google's OAuth client belongs to Infinall and only accepts their origin.
-//     A popup from this panel is closed with origin_mismatch, and a loopback
-//     redirect is refused with redirect_uri_mismatch. So the credential cannot
-//     be minted here.
-//   * Their API answers no CORS header for our origin, and their app posts
-//     nothing back to an opener. So the panel cannot read the session it
-//     creates in the other tab.
-//
-// One click can therefore start the sign-in, but the session has to be carried
-// back by the person doing it. That is what this button does: it opens the
-// sign-in page, then asks for the one value that page stores, in a small field
-// that appears only after the click. There is no separate "manual token" tab
-// and no cookie juggling — the field takes whatever the browser has and the
-// server sorts out which one it is.
-function bindGoogleForm() {
-  const form = $("#formGoogle");
-  const btn = $("#btnGoogleSignIn");
-  const hint = $("#googleHint");
-
-  btn?.addEventListener("click", () => {
-    // Open the real sign-in page. This is the only step Google accepts.
-    window.open("https://app.infinall.ai/", "_blank", "noopener,noreferrer");
-    hint.className = "hint";
-    hint.textContent = "Sign in there with Google, then paste the session it gives you.";
-    showGoogleSessionField();
-  });
-
-  form?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const raw = String(form.session?.value || "").trim();
-    if (!raw) {
-      hint.className = "hint err";
-      hint.textContent = "Paste the session first.";
-      return;
-    }
-    // The field accepts either shape the upstream stores: a bare access token,
-    // or a cookie string containing the refresh token. The server route is the
-    // same one the other methods use, so a bad value is reported in one place.
-    const looksLikeCookie = /infinall_session=|refresh_token=|[a-z_]+=[^;\s]+;/.test(raw);
-    const payload = looksLikeCookie ? { cookies: raw } : { accessToken: raw };
-
-    hint.className = "hint";
-    hint.textContent = "Checking…";
-    try {
-      const res = await api("accounts/import", { method: "POST", body: payload });
-      if (res.warning) toast(res.warning, "warn");
-      else toast("Account added", "ok");
-      form.reset();
-      hint.textContent = "";
-      hideGoogleSessionField();
-      await load();
-    } catch (err) {
-      hint.className = "hint err";
-      hint.textContent = err.message;
-    }
-  });
-}
-
-function showGoogleSessionField() {
-  const box = $("#googleSession");
-  if (box) box.hidden = false;
-}
-
-function hideGoogleSessionField() {
-  const box = $("#googleSession");
-  if (box) box.hidden = true;
 }
 
 function bindOtp() {
@@ -767,7 +691,6 @@ async function boot() {
 bindNav();
 bindAddMode();
 bindOtp();
-bindGoogleForm();
 bindPasswordForm();
 bindAccountActions();
 bindKeys();

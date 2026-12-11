@@ -748,12 +748,13 @@ async function adminRoute(req, res, url) {
         // Ask the service which methods this address actually has. An account
         // created through Google has no password at all, so a password sign-in
         // is refused upstream with a generic message; naming the reason here is
-        // the difference between "it does not work" and "use the Google tab".
+        // the difference between "it does not work" and "this address has no
+        // password".
         const methods = await up.authMethods(email).catch(() => null);
         const list = Array.isArray(methods?.methods) ? methods.methods : [];
         if (list.length && !list.includes("password")) {
           const hint = list.includes("google")
-            ? "this account signs in with Google; use the Google tab"
+            ? "this address has no password; it was created with Google, so use the one-time code tab instead"
             : `this account signs in with ${list.join(" or ")}`;
           return bad(res, 400, hint, "method_not_available");
         }
@@ -769,52 +770,6 @@ async function adminRoute(req, res, url) {
           },
         });
         await enrichAccount(rec);
-        return json(res, 200, { ok: true, account: publicAccount(rec) });
-      } catch (err) {
-        return bad(res, err.status || 502, err.message);
-      }
-    }
-
-    // Google sign-in. The panel renders Google's own button and posts the
-    // credential it mints; the exchange happens here so the refresh cookie is
-    // captured exactly as in the other two methods. The token itself is never
-    // stored or logged: only the Infinall session it produced.
-    if (parts[1] === "google" && method === "POST") {
-      const body = await readBody(req);
-      try {
-        const data = await up.loginGoogle(body.idToken);
-        const tokens = {
-          access: data.accessToken || "",
-          accessExp: up.jwtExp(data.accessToken) || Date.now() + 50 * 60_000,
-          cookies: up.mergeCookies("", data.setCookies || []),
-          userId: data.userId || "",
-        };
-
-        // Google never says which address signed in: the exchange returns only
-        // a session. The email is read from the profile, and only then can an
-        // existing account be recognised. Creating the record first meant a
-        // second Google sign-in added a duplicate next to the original, which
-        // the pool then had to choose between.
-        let email = "";
-        try {
-          const probe = { id: "probe", tokens };
-          const me = await up.fetchMe(probe);
-          email = me.email || "";
-        } catch {
-          // A profile read is best effort; the session itself is already valid.
-        }
-
-        const existing = email
-          ? store.getState().accounts.find((a) => a.email && a.email.toLowerCase() === email.toLowerCase())
-          : null;
-        const rec = store.newAccountRecord({
-          email,
-          label: body.label || email || existing?.label || "Google account",
-          tokens,
-        });
-        await enrichAccount(rec);
-        if (!rec.label || rec.label === "Google account") rec.label = rec.email || rec.label;
-        store.save();
         return json(res, 200, { ok: true, account: publicAccount(rec) });
       } catch (err) {
         return bad(res, err.status || 502, err.message);
