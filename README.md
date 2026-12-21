@@ -1,3 +1,17 @@
+<div align="center">
+
+[![Telegram](https://img.shields.io/badge/Telegram-@tscsam-26A5E4?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/tscsam)
+[![YouTube](https://img.shields.io/badge/YouTube-@TSCSAM-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/@TSCSAM)
+[![Instagram](https://img.shields.io/badge/Instagram-@tscsam.dev-E4405F?style=for-the-badge&logo=instagram&logoColor=white)](https://www.instagram.com/tscsam.dev)
+[![Website](https://img.shields.io/badge/Website-digitkey.online-0EA5E9?style=for-the-badge&logo=googlechrome&logoColor=white)](https://digitkey.online)
+
+**⭐ اگر این پروژه به کارتان آمد، با یک ستاره در گیت‌هاب و انتشار آن در حد توان‌تان از ما حمایت کنید.**
+**برای آموزش، پشتیبانی فارسی و اطلاع از نسخه‌های تازه، ما را در تلگرام و یوتیوب دنبال کنید.**
+
+</div>
+
+---
+
 # پروکسی Infinall
 
 پروکسی چندحسابی برای سایت
