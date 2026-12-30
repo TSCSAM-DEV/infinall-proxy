@@ -21,7 +21,7 @@ const getArg = (name, fallback = "") => {
 
 const BASE = getArg("--base", process.env.PROXY || "http://127.0.0.1:8787/v1");
 const KEY = getArg("--key", process.env.KEY || "");
-const MODEL = getArg("--model", process.env.MODEL || "claude-opus-5-5");
+const MODEL = getArg("--model", process.env.MODEL || "spark");
 const PROJECT = getArg("--project", process.cwd());
 const TASK = getArg("--task", "Audit this website and report the problems you find.");
 const MAX_STEPS = Number(getArg("--steps", "12"));

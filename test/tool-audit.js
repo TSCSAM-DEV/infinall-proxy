@@ -16,7 +16,7 @@ const getArg = (n, d = "") => {
 
 const BASE = getArg("--base", process.env.PROXY || "http://127.0.0.1:8787/v1");
 const KEY = getArg("--key", process.env.KEY || "");
-const MODEL = getArg("--model", "claude-opus-5-5");
+const MODEL = getArg("--model", "spark");
 const ROUNDS = Number(getArg("--rounds", "1"));
 
 if (!KEY) {

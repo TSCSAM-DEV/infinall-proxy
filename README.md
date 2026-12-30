@@ -214,7 +214,7 @@ curl http://127.0.0.1:8787/v1/chat/completions \
   -H "Authorization: Bearer inp-xxx" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "claude-opus-5-5",
+    "model": "spark",
     "messages": [{"role":"user","content":"Weather in Tehran?"}],
     "tools": [{
       "type": "function",

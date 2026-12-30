@@ -78,6 +78,12 @@ try {
     (html.match(/data-mode="/g) || []).length === 2,
     String((html.match(/data-mode="/g) || []).length));
 
+  // ---- 2b. the account table shows credits and the reset time -----------
+  check("the accounts table has a credits column", /<th>Credits<\/th>/.test(html));
+  check("the accounts table has a resets column", /<th>Resets<\/th>/.test(html));
+  check("account rows render the credit snapshot and reset time",
+    /a\.credits/.test(app) && /fmtReset\(/.test(app));
+
   // ---- 3. the refresh path reloads the open view ----------------------
   // This is the reported defect: Refresh redrew /state only, so the log table
   // kept showing whatever it had when the view was opened.

@@ -328,8 +328,8 @@ export async function fetchMe(account) {
   return res.json?.data ?? res.json ?? {};
 }
 
-export async function fetchCredits(account) {
-  const res = await authed(account, "/credits/balance");
+export async function fetchCredits(account, { timeout } = {}) {
+  const res = await authed(account, "/credits/balance", timeout ? { timeout } : {});
   if (res.status !== 200) throw errorFrom(res, "could not read credits");
   return res.json?.data ?? {};
 }

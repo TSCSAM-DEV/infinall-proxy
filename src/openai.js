@@ -93,10 +93,7 @@ let catalog = { at: 0, models: [], access: null };
 
 const FALLBACK_MODELS = [
   { id: "auto", name: "Auto", context: 200000, reasoning: true },
-  { id: "claude-opus-5-5", name: "Claude Opus 5.5", context: 200000, reasoning: true },
-  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", context: 200000, reasoning: true },
-  { id: "gpt-6.2-astra", name: "GPT 6.2 Astra", context: 200000, reasoning: true },
-  { id: "gpt-6.2-sol", name: "GPT 6.2 Sol", context: 200000, reasoning: true },
+  { id: "spark", name: "Spark" },
 ];
 
 function normalizeModel(m) {
@@ -134,7 +131,7 @@ export function catalogSnapshot() {
 }
 
 export function openaiModelList() {
-  const models = catalog.models.length ? catalog.models : FALLBACK_MODELS;
+  const models = (catalog.models.length ? catalog.models : FALLBACK_MODELS).filter((m) => !m.locked);
   return {
     object: "list",
     data: models.map((m) => ({
@@ -161,7 +158,7 @@ export function resolveModel(requested) {
   const lower = want.toLowerCase();
   const ci = models.find((m) => m.id.toLowerCase() === lower);
   if (ci) return ci.id;
-  // Accept display names ("Claude Opus 5.5") from clients that paste them.
+  // Accept display names ("Spark Pro") from clients that paste them.
   const byName = models.find((m) => m.name.toLowerCase() === lower);
   if (byName) return byName.id;
   const loose = models.find((m) => m.id.toLowerCase().includes(lower) || lower.includes(m.id.toLowerCase()));

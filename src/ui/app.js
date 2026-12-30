@@ -211,9 +211,27 @@ function renderQuick() {
       <span></span></div>`;
 }
 
+function fmtReset(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  const utc = d.toLocaleString("en-US", {
+    month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit",
+    hour12: false, timeZone: "UTC",
+  });
+  return `${utc} UTC`;
+}
+
 function renderAccounts() {
   const d = state.data;
   const rows = d.accounts.map((a) => {
+    const c = a.credits;
+    const credits = c
+      ? `<span title="${escapeAttr(`Free ${c.free} · paid ${c.pro} · total ${c.total}`)}">${num(Math.floor(c.spendable ?? c.total ?? 0))}</span>`
+      : `<span class="muted">—</span>`;
+    const reset = c?.resetAt
+      ? `<span title="${escapeAttr(`Local time: ${new Date(c.resetAt).toLocaleString()}`)}">${escapeHtml(fmtReset(c.resetAt))}</span>`
+      : `<span class="muted">—</span>`;
+
     let status = `<span class="pill ok">Active</span>`;
     if (!a.enabled) status = `<span class="pill off">Disabled</span>`;
     else if (a.needsReauth) status = `<span class="pill err" title="The refresh cookie was revoked. Use the One-time code tab to add this account again.">Sign in again</span>`;
@@ -236,6 +254,8 @@ function renderAccounts() {
       <td><div class="cell-name"><strong>${escapeHtml(a.label || a.email || "Unnamed")}</strong>
         <span>${escapeHtml(a.email || a.id)}</span></div></td>
       <td>${escapeHtml(a.plan || "—")}${a.primary ? ' <span class="tag">primary</span>' : ""}</td>
+      <td class="num">${credits}</td>
+      <td>${reset}</td>
       <td>${status}</td>
       <td class="num">${num(a.stats?.requests || 0)}</td>
       <td>${err}</td>

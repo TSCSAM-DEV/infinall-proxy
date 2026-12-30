@@ -93,7 +93,7 @@ This is the decisive test. Many proxies silently drop the `tools` field.
 
 ```bash
 cat > /tmp/audit-tools.json <<'EOF'
-{"model":"claude-opus-5-5",
+{"model":"spark",
  "messages":[{"role":"user","content":"What is the weather in Tehran? Use the tool."}],
  "tools":[{"type":"function","function":{"name":"get_weather","description":"Get the current weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}
 EOF
@@ -139,7 +139,7 @@ parameter that the model cannot guess.
 
 ```bash
 cat > /tmp/audit-obscure.json <<'EOF'
-{"model":"claude-opus-5-5",
+{"model":"spark",
  "messages":[{"role":"user","content":"Use the zqx_rotate_pipeline tool on stage 7."}],
  "tools":[{"type":"function","function":{"name":"zqx_rotate_pipeline","description":"Rotates an internal pipeline stage","parameters":{"type":"object","properties":{"stage":{"type":"integer","description":"Stage number 1-9"},"mode":{"type":"string","enum":["soft","hard"]}},"required":["stage"]}}}]}
 EOF
@@ -163,7 +163,7 @@ A proxy that flattens the schema produces empty or malformed arguments here.
 
 ```bash
 cat > /tmp/audit-nested.json <<'EOF'
-{"model":"claude-opus-5-5",
+{"model":"spark",
  "messages":[{"role":"user","content":"Create three files at once: a.md, b.md, c.md. Use write_files with the files array."}],
  "tools":[{"type":"function","function":{"name":"write_files","description":"Write several files at once","parameters":{"type":"object","properties":{"files":{"type":"array","description":"List of files","items":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},"overwrite":{"type":"boolean"}},"required":["files"]}}}]}
 EOF
@@ -203,7 +203,7 @@ call the tool at all. Spelling the nested shape out in the prompt fixed it.
 
 ```bash
 cat > /tmp/audit-parallel.json <<'EOF'
-{"model":"claude-opus-5-5",
+{"model":"spark",
  "messages":[{"role":"user","content":"Check the weather in Tehran and search the web for infinall.ai at the same time. Use both tools in one reply."}],
  "parallel_tool_calls":true,
  "tools":[
@@ -229,7 +229,7 @@ real tool names, including ones that resemble shell commands.
 
 ```bash
 cat > /tmp/audit-harness.json <<'EOF'
-{"model":"claude-opus-5-5",
+{"model":"spark",
  "messages":[{"role":"user","content":"Use the Skill tool to run the rtl-moratab skill, then use Read to open /etc/hostname. Then use Bash to run uname -a."}],
  "tools":[
   {"type":"function","function":{"name":"Skill","description":"Invoke a skill by name","parameters":{"type":"object","properties":{"skill":{"type":"string","description":"Skill name"},"args":{"type":"string"}},"required":["skill"]}}},
@@ -263,7 +263,7 @@ double underscores.
 
 ```bash
 cat > /tmp/audit-mcp.json <<'EOF'
-{"model":"claude-opus-5-5",
+{"model":"spark",
  "messages":[{"role":"user","content":"Write a python script to /tmp/hello.py using the mcp__filesystem__write_file tool. Then launch a subagent with the Agent tool."}],
  "tools":[
   {"type":"function","function":{"name":"mcp__filesystem__write_file","description":"Write a file via MCP filesystem server","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string","description":"File content, may be multi-line"}},"required":["path","content"]}}},
@@ -287,7 +287,7 @@ This is what a harness actually does: call a tool, feed the result back, call an
 
 ```bash
 cat > /tmp/audit-loop.json <<'EOF'
-{"model":"claude-opus-5-5",
+{"model":"spark",
  "messages":[
   {"role":"user","content":"Read package.json and then create a file NOTES.md summarizing it. Use the tools."},
   {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"list_dir","arguments":"{\"path\":\".\"}"}}]},
@@ -321,7 +321,7 @@ Harnesses rely on the model seeing errors and adapting.
 
 ```bash
 cat > /tmp/audit-error.json <<'EOF'
-{"model":"claude-opus-5-5",
+{"model":"spark",
  "messages":[
   {"role":"user","content":"Read /nope/missing.txt and then tell me what happened."},
   {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"Read","arguments":"{\"file_path\":\"/nope/missing.txt\"}"}}]},
@@ -347,7 +347,7 @@ and may also miss the call.
 
 ```bash
 cat > /tmp/audit-stream.json <<'EOF'
-{"model":"claude-opus-5-5","stream":true,
+{"model":"spark","stream":true,
  "messages":[{"role":"user","content":"Weather in Tehran? Use the tool."}],
  "tools":[{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}
 EOF
@@ -380,7 +380,7 @@ and can trip client timeouts.
 
 ```bash
 cat > /tmp/audit-prose.json <<'EOF'
-{"model":"claude-opus-5-5","stream":true,
+{"model":"spark","stream":true,
  "messages":[{"role":"user","content":"Count from 1 to 8 in words, one per line."}],
  "tools":[{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}
 EOF
@@ -415,7 +415,7 @@ const tools = Array.from({length: 30}, (_, i) => ({
       c: { type: "array", items: { type: "string" } } }, required: ["a"] } }
 }));
 require("fs").writeFileSync("/tmp/audit-big.json", JSON.stringify({
-  model: "claude-opus-5-5",
+  model: "spark",
   messages: [{ role: "user", content: "Use tool_7 with a=hello. Just call it." }],
   tools
 }));
@@ -437,7 +437,7 @@ Expected: exactly `tool_7` with `{"a":"hello"}`.
 ```bash
 # none — must suppress all calls
 cat > /tmp/audit-choice-none.json <<'EOF'
-{"model":"claude-opus-5-5",
+{"model":"spark",
  "messages":[{"role":"user","content":"Weather in Tehran?"}],
  "tool_choice":"none",
  "tools":[{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}
@@ -471,7 +471,7 @@ Harnesses that parse structured output depend on this.
 
 ```bash
 cat > /tmp/audit-json.json <<'EOF'
-{"model":"claude-opus-5-5",
+{"model":"spark",
  "response_format":{"type":"json_object"},
  "messages":[{"role":"user","content":"Return an object with the keys name and version."}]}
 EOF

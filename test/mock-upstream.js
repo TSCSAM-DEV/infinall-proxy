@@ -131,7 +131,11 @@ const server = http.createServer(async (req, res) => {
   if (p === "/api/v1/credits/balance") {
     const a = authed();
     if (!a) return json(res, 401, { message: "Invalid access token", errorCode: "TOKEN_MISSING" });
-    return json(res, 200, { success: true, data: { credits: a.rec.credits } });
+    return json(res, 200, { success: true, data: {
+      free_credits: a.rec.credits, pro_credits: 0, total: a.rec.credits,
+      spendable_total: a.rec.credits, plan_credits: 0, plan_credits_expires_at: null,
+      purchased_credits: 0, purchased_expires_at: null,
+    } });
   }
 
   if (p === "/api/v1/workspaces") {
@@ -162,10 +166,8 @@ const server = http.createServer(async (req, res) => {
     if (!a) return json(res, 401, { message: "Invalid access token", errorCode: "TOKEN_MISSING" });
     return json(res, 200, {
       models: [
-        { id: "auto", name: "Auto", context_window: 200000, reasoning: true },
-        { id: "claude-opus-5-5", name: "Claude Opus 5.5", context_window: 200000, reasoning: true, vision: true },
-        { id: "gpt-6.2-sol", name: "GPT 6.2 Sol", context_window: 200000, reasoning: true },
-        { id: "gemini-3.8-flash", name: "Gemini 3.8 Flash", context_window: 1000000, reasoning: false, vision: true },
+        { id: "spark", name: "Spark", locked: false },
+        { id: "spark-pro", name: "Spark Pro", locked: true, requiredPlan: "starter", lockReason: "Starter plan required" },
       ],
       access: { plan: a.rec.plan, video: true },
       council: { min_members: 2, max_members: 4 },

@@ -144,6 +144,76 @@ function authorizeApi(req, res) {
 }
 
 // ---------------------------------------------------------------------------
+// credit balance
+// ---------------------------------------------------------------------------
+//
+// The panel shows each account's remaining credits and when they reset. The
+// site resets free credits at 00:00 UTC on the first of the month; a paid
+// plan carries its own expiry in the balance response. The snapshot lives on
+// the account record so polling the panel does not hit the upstream every 30s.
+
+const CREDITS_TTL_MS = 60_000;
+const creditsInflight = new Map();
+
+function creditsSnapshot(data) {
+  const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  return {
+    at: Date.now(),
+    free: n(data.free_credits),
+    pro: n(data.pro_credits),
+    total: n(data.total),
+    spendable: n(data.spendable_total ?? data.total),
+    planCredits: n(data.plan_credits),
+    planExpiresAt: data.plan_credits_expires_at || null,
+    purchasedExpiresAt: data.purchased_expires_at || null,
+  };
+}
+
+function nextFreeReset(now = Date.now()) {
+  const d = new Date(now);
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1)).toISOString();
+}
+
+function creditResetAt(account) {
+  const c = account.credits;
+  if (!c) return null;
+  if (c.planCredits > 0 && c.planExpiresAt) return c.planExpiresAt;
+  const plan = account.tokens?.plan || "free";
+  return plan === "free" ? nextFreeReset() : null;
+}
+
+function refreshCredits(account) {
+  if (creditsInflight.has(account.id)) return creditsInflight.get(account.id);
+  const p = (async () => {
+    try {
+      const data = await up.fetchCredits(account, { timeout: 8000 });
+      account.credits = creditsSnapshot(data);
+      store.save();
+    } catch {
+      // Keep the last snapshot; the panel still shows it.
+    } finally {
+      creditsInflight.delete(account.id);
+    }
+    return account.credits || null;
+  })();
+  creditsInflight.set(account.id, p);
+  return p;
+}
+
+async function refreshStaleCredits() {
+  const now = Date.now();
+  const stale = store.getState().accounts.filter((a) => a.enabled && !a.needsReauth
+    && (!a.credits?.at || now - a.credits.at > CREDITS_TTL_MS));
+  if (!stale.length) return;
+  let timer;
+  await Promise.race([
+    Promise.allSettled(stale.map((a) => refreshCredits(a))),
+    new Promise((resolve) => { timer = setTimeout(resolve, 2000); }),
+  ]);
+  clearTimeout(timer);
+}
+
+// ---------------------------------------------------------------------------
 // account serialization for the panel (never leaks tokens)
 // ---------------------------------------------------------------------------
 
@@ -169,6 +239,7 @@ function publicAccount(a) {
     needsReauth: Boolean(a.needsReauth),
     inflight: pool.inflight(a.id),
     stats: a.stats,
+    credits: a.credits ? { ...a.credits, resetAt: creditResetAt(a) } : null,
   };
 }
 
@@ -684,6 +755,7 @@ async function adminRoute(req, res, url) {
 
   // --- state --------------------------------------------------------------
   if (parts[0] === "state" && method === "GET") {
+    await refreshStaleCredits();
     const cat = oa.catalogSnapshot();
     return json(res, 200, {
       version: config.version,
@@ -828,10 +900,10 @@ async function adminRoute(req, res, url) {
       if (parts[2] === "test" && method === "POST") {
         try {
           const me = await up.fetchMe(account);
-          const credits = await up.fetchCredits(account).catch(() => null);
           pool.clearCooldown(account);
           pool.noteSuccess(account);
           account.tokens.plan = me.plan || account.tokens.plan || "";
+          const credits = await refreshCredits(account);
           store.save();
           return json(res, 200, { ok: true, me, credits });
         } catch (err) {
@@ -846,6 +918,7 @@ async function adminRoute(req, res, url) {
           await up.forceRefresh(account);
           const me = await up.fetchMe(account);
           account.tokens.plan = me.plan || account.tokens.plan || "";
+          await refreshCredits(account);
           store.save();
           return json(res, 200, { ok: true, expiresAt: account.tokens.accessExp });
       } catch (err) {
@@ -970,7 +1043,7 @@ async function enrichAccount(account) {
     const spaces = await up.fetchWorkspaces(account).catch(() => []);
     const active = spaces.find((s) => s.is_default) || spaces[0];
     if (active?.id) account.tokens.workspaceId = active.id;
-    await up.fetchCredits(account).catch(() => null);
+    await refreshCredits(account);
     store.save();
   } catch (err) {
     throw err;

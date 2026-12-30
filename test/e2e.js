@@ -121,6 +121,8 @@ async function main() {
     const acc1 = r.data?.account;
     check("account probe reads the plan", acc1?.plan === "pro", JSON.stringify(acc1));
     check("session cookies are not exposed to the panel", !JSON.stringify(acc1 || {}).includes("sess-"), JSON.stringify(acc1));
+    check("account probe stores the remaining credits",
+      acc1?.credits?.total === 3210 && acc1?.credits?.spendable === 3210, JSON.stringify(acc1?.credits));
 
     // ---- password account ----------------------------------------------
     mockState().accounts.set("second@example.com", {
@@ -132,6 +134,15 @@ async function main() {
     });
     r = await api("accounts/login", { method: "POST", body: { email: "second@example.com", password: "pw2" } });
     check("password sign-in adds a second account", r.status === 200 && r.data?.account?.email === "second@example.com");
+    const acc2 = r.data?.account;
+    check("a free-plan account reports its remaining credits",
+      acc2?.credits?.total === 5 && acc2?.credits?.free === 5, JSON.stringify(acc2?.credits));
+    check("a free-plan account reports the monthly reset at 00:00 UTC on the 1st",
+      acc2?.credits?.resetAt
+        && new Date(acc2.credits.resetAt).getUTCDate() === 1
+        && new Date(acc2.credits.resetAt).getUTCHours() === 0
+        && new Date(acc2.credits.resetAt).getTime() > Date.now(),
+      JSON.stringify(acc2?.credits));
 
     // ---- a Google-only address is told so, not refused generically -------
     // An account created through Google has no password. The upstream answers
@@ -154,8 +165,8 @@ async function main() {
 
     // ---- models ---------------------------------------------------------
     r = await api("models/refresh", { method: "POST" });
-    check("model catalog is fetched through an account", r.status === 200 && r.data?.models?.length >= 3);
-    check("catalog carries model ids", r.data?.models?.some((m) => m.id === "claude-opus-5-5"));
+    check("model catalog is fetched through an account", r.status === 200 && r.data?.models?.length >= 2);
+    check("catalog carries model ids", r.data?.models?.some((m) => m.id === "spark"));
 
     // ---- keys -----------------------------------------------------------
     r = await api("keys", { method: "POST", body: { name: "e2e" } });
@@ -164,15 +175,16 @@ async function main() {
 
     let m = await fetch(`${BASE}/v1/models`, { headers: { Authorization: `Bearer ${key}` } });
     const models = await m.json();
-    check("/v1/models lists the catalog", m.status === 200 && models.data?.some((x) => x.id === "claude-opus-5-5"));
+    check("/v1/models lists the catalog", m.status === 200 && models.data?.some((x) => x.id === "spark"));
+    check("/v1/models leaves out locked models", !models.data?.some((x) => x.id === "spark-pro"));
 
     // ---- non-streamed chat ---------------------------------------------
-    r = await chat({ model: "claude-opus-5-5", messages: [{ role: "user", content: "سلام" }] }, key);
+    r = await chat({ model: "spark", messages: [{ role: "user", content: "سلام" }] }, key);
     check("non-streamed chat answers", r.status === 200 && r.json?.choices?.[0]?.message?.content?.includes("پاسخ آزمایشی"),
       JSON.stringify(r.json).slice(0, 200));
     check("non-streamed chat reports usage", r.json?.usage?.total_tokens > 0);
     check("upstream received model and conversation", mockState().chatCalls.length === 1
-      && mockState().chatCalls[0].model === "claude-opus-5-5"
+      && mockState().chatCalls[0].model === "spark"
       && mockState().chatCalls[0].conversationId.length > 0);
 
     // ---- streamed chat --------------------------------------------------
@@ -499,6 +511,8 @@ async function main() {
     // ---- account test endpoint -----------------------------------------
     r = await api(`accounts/${acc1.id}/test`, { method: "POST" });
     check("account test reaches the upstream", r.status === 200 && r.data?.me?.plan === "pro");
+    check("account test refreshes the stored credits",
+      r.data?.credits?.total === 3210, JSON.stringify(r.data?.credits));
 
     // ---- account delete -------------------------------------------------
     r = await api(`accounts/${acc1.id}`, { method: "DELETE" });
